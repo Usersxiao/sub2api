@@ -208,6 +208,19 @@ type UsageLog struct {
 	VideoResolution      *string
 	VideoDurationSeconds *int
 
+	// AI 应用生成任务投影字段（查询时从 runninghub_tasks 合并，不写入 usage_logs；见 §3.12, D-11）
+	Source          string // "model" | "ai_app"
+	RecordID        string // "rh_<uuid>" 或 "<id>"
+	AppID           string
+	PointsCharged   *float64
+	TaskStatus      string // "succeeded" | "failed_refunded" | "failed" | "cancelled"
+	UpstreamPoints  *float64
+	PoolAccountID   *int64
+	PoolAccountName *string
+	InputsSummary   map[string]any
+	TaskOutputs     []RunningHubOutputFile
+	TaskLedger      []RunningHubCreditLedgerEntry
+
 	CreatedAt time.Time
 
 	User         *User

@@ -105,8 +105,9 @@ type OpsErrorLogFilter struct {
 	StartTime *time.Time
 	EndTime   *time.Time
 
-	Platform  string
-	GroupID   *int64
+	Platform        string
+	ExcludePlatform string
+	GroupID         *int64
 	AccountID *int64
 
 	StatusCodes      []int

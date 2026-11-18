@@ -203,11 +203,18 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		}
 	}
 
+	source := strings.ToLower(strings.TrimSpace(c.Query("source")))
+	if source != "" && source != "all" && source != "model" && source != "ai_app" {
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return nil, false
+	}
+
 	return &userUsageFilters{
 		Filters: usagestats.UsageLogFilters{
 			UserID:             subject.UserID,
 			APIKeyID:           apiKeyID,
 			GroupID:            groupID,
+			RequestID:          strings.TrimSpace(c.Query("request_id")),
 			Model:              strings.TrimSpace(c.Query("model")),
 			ModelFilterSource:  usagestats.ModelSourceRequested,
 			RequestType:        requestType,
@@ -217,6 +224,8 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			BillingMode:        billingMode,
 			StartTime:          startPtr,
 			EndTime:            endPtr,
+			Source:             source,
+			Cursor:             strings.TrimSpace(c.Query("cursor")),
 		},
 		StartTime: derefTime(startPtr),
 		EndTime:   derefTime(endPtr),
@@ -256,7 +265,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 	for i := range records {
 		out = append(out, *dto.UsageLogFromService(&records[i]).Localized(c.GetHeader("Accept-Language")))
 	}
-	response.Paginated(c, out, result.Total, page, pageSize)
+	nextCursor := ""
+	if result != nil {
+		nextCursor = result.NextCursor
+	}
+	response.PaginatedWithCursor(c, out, result.Total, page, pageSize, nextCursor)
 }
 
 // ListErrors handles listing the current user's failed requests (redacted).
@@ -306,6 +319,17 @@ func (h *UsageHandler) ListErrors(c *gin.Context) {
 	}
 
 	filter.Model = strings.TrimSpace(c.Query("model"))
+	filter.RequestID = strings.TrimPrefix(strings.TrimSpace(c.Query("request_id")), "rh_")
+	switch strings.ToLower(strings.TrimSpace(c.Query("source"))) {
+	case "", "all":
+	case "ai_app":
+		filter.Platform = "runninghub"
+	case "model":
+		filter.ExcludePlatform = "runninghub"
+	default:
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
+	}
 
 	if k := strings.TrimSpace(c.Query("api_key_id")); k != "" {
 		n, err := strconv.ParseInt(k, 10, 64)
@@ -373,7 +397,7 @@ func (h *UsageHandler) GetErrorDetail(c *gin.Context) {
 	response.Success(c, detail)
 }
 
-// GetByID handles getting a single usage record
+// GetByID handles getting a single usage record (model usage_log ID or rh_<uuid> AI app task ID)
 // GET /api/v1/usage/:id
 func (h *UsageHandler) GetByID(c *gin.Context) {
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
@@ -382,13 +406,21 @@ func (h *UsageHandler) GetByID(c *gin.Context) {
 		return
 	}
 
-	usageID, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil {
-		response.BadRequest(c, "Invalid usage ID")
-		return
+	rawID := strings.TrimSpace(c.Param("id"))
+	var (
+		record *service.UsageLog
+		err    error
+	)
+	if strings.HasPrefix(rawID, "rh_") || strings.Contains(rawID, "-") {
+		record, err = h.usageService.GetAIAppByTaskID(c.Request.Context(), rawID)
+	} else {
+		usageID, perr := strconv.ParseInt(rawID, 10, 64)
+		if perr != nil {
+			response.BadRequest(c, "Invalid usage ID")
+			return
+		}
+		record, err = h.usageService.GetByID(c.Request.Context(), usageID)
 	}
-
-	record, err := h.usageService.GetByID(c.Request.Context(), usageID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -417,6 +449,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		return
 	}
 	stats.TotalAccountCost = nil
+	stats.TotalUpstreamPoints = nil
 	stats.UpstreamEndpoints = nil
 	stats.EndpointPaths = nil
 

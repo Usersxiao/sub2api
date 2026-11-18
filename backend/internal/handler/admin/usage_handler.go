@@ -182,6 +182,12 @@ func (h *UsageHandler) List(c *gin.Context) {
 		endTime = &t
 	}
 
+	source := strings.ToLower(strings.TrimSpace(c.Query("source")))
+	if source != "" && source != "all" && source != "model" && source != "ai_app" {
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
+	}
+
 	params := pagination.PaginationParams{
 		Page:      page,
 		PageSize:  pageSize,
@@ -205,6 +211,8 @@ func (h *UsageHandler) List(c *gin.Context) {
 		StartTime:             startTime,
 		EndTime:               endTime,
 		ExactTotal:            exactTotal,
+		Source:                source,
+		Cursor:                strings.TrimSpace(c.Query("cursor")),
 	}
 
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, filters)
@@ -213,7 +221,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
-	response.Paginated(c, adminUsageLogResponses(c, records), result.Total, page, pageSize)
+	nextCursor := ""
+	if result != nil {
+		nextCursor = result.NextCursor
+	}
+	response.PaginatedWithCursor(c, adminUsageLogResponses(c, records), result.Total, page, pageSize, nextCursor)
 }
 
 // Stats handles getting usage statistics with filters
@@ -343,6 +355,12 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		endTime = now
 	}
 
+	source := strings.ToLower(strings.TrimSpace(c.Query("source")))
+	if source != "" && source != "all" && source != "model" && source != "ai_app" {
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
+	}
+
 	// Build filters and call GetStatsWithFilters
 	filters := usagestats.UsageLogFilters{
 		UserID:                userID,
@@ -359,6 +377,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             &startTime,
 		EndTime:               &endTime,
+		Source:                source,
 	}
 
 	var stats *usagestats.UsageStats

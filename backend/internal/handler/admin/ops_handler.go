@@ -137,6 +137,19 @@ func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		filter.Platform = platform
 	}
+	if rid := strings.TrimSpace(c.Query("request_id")); rid != "" {
+		filter.RequestID = strings.TrimPrefix(rid, "rh_")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("source"))) {
+	case "", "all":
+	case "ai_app":
+		filter.Platform = "runninghub"
+	case "model":
+		filter.ExcludePlatform = "runninghub"
+	default:
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
+	}
 	if v := strings.TrimSpace(c.Query("group_id")); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || id <= 0 {
@@ -265,6 +278,19 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		filter.Platform = platform
+	}
+	if rid := strings.TrimSpace(c.Query("request_id")); rid != "" {
+		filter.RequestID = strings.TrimPrefix(rid, "rh_")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("source"))) {
+	case "", "all":
+	case "ai_app":
+		filter.Platform = "runninghub"
+	case "model":
+		filter.ExcludePlatform = "runninghub"
+	default:
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
 	}
 	if v := strings.TrimSpace(c.Query("group_id")); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
@@ -396,6 +422,19 @@ func (h *OpsHandler) ListRequestErrorUpstreamErrors(c *gin.Context) {
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		filter.Platform = platform
 	}
+	if rid := strings.TrimSpace(c.Query("request_id")); rid != "" {
+		filter.RequestID = strings.TrimPrefix(rid, "rh_")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("source"))) {
+	case "", "all":
+	case "ai_app":
+		filter.Platform = "runninghub"
+	case "model":
+		filter.ExcludePlatform = "runninghub"
+	default:
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
+	}
 
 	// Prefer exact match on request_id; if missing, fall back to client_request_id.
 	if requestID != "" {
@@ -479,6 +518,19 @@ func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 
 	if platform := strings.TrimSpace(c.Query("platform")); platform != "" {
 		filter.Platform = platform
+	}
+	if rid := strings.TrimSpace(c.Query("request_id")); rid != "" {
+		filter.RequestID = strings.TrimPrefix(rid, "rh_")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Query("source"))) {
+	case "", "all":
+	case "ai_app":
+		filter.Platform = "runninghub"
+	case "model":
+		filter.ExcludePlatform = "runninghub"
+	default:
+		response.BadRequest(c, "Invalid source, allowed values: all, model, ai_app")
+		return
 	}
 	if v := strings.TrimSpace(c.Query("group_id")); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)

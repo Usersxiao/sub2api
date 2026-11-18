@@ -27,6 +27,7 @@ type ClientConfigurationHandler struct {
 	// chatExecution is set only after the invoke composition was assembled, so
 	// bootstrap.features.chat reports what this instance can actually execute.
 	chatExecution bool
+	runningHub    *service.RunningHubService
 }
 
 // EnableChatExecution is called by the invoke provider after a successful
@@ -34,6 +35,13 @@ type ClientConfigurationHandler struct {
 func (h *ClientConfigurationHandler) EnableChatExecution() {
 	if h != nil {
 		h.chatExecution = true
+	}
+}
+
+// SetRunningHubService wires RunningHub feature gating into bootstrap.features.runninghub (§4.1, §8).
+func (h *ClientConfigurationHandler) SetRunningHubService(rh *service.RunningHubService) {
+	if h != nil {
+		h.runningHub = rh
 	}
 }
 
@@ -74,9 +82,14 @@ func (h *ClientConfigurationHandler) GetConfiguration(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Client configuration is temporarily unavailable")
 		return
 	}
-	if h.chatExecution && snapshot != nil {
+	if snapshot != nil && (h.chatExecution || h.runningHub != nil) {
 		published := *snapshot
-		published.Bootstrap.Features.Chat = true
+		if h.chatExecution {
+			published.Bootstrap.Features.Chat = true
+		}
+		if h.runningHub != nil {
+			published.Bootstrap.Features.Runninghub = h.runningHub.IsFeatureEnabledForUser(c.Request.Context(), subject.UserID)
+		}
 		snapshot = &published
 	}
 	response.Success(c, snapshot)

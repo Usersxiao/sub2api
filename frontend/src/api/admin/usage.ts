@@ -20,6 +20,9 @@ export interface AdminUsageStatsResponse {
   total_cost: number
   total_actual_cost: number
   total_account_cost: number
+  total_points_charged?: number
+  ai_app_requests?: number
+  total_upstream_points?: number
   average_duration_ms: number
   endpoints?: EndpointStat[]
   upstream_endpoints?: EndpointStat[]
@@ -121,10 +124,14 @@ export async function getStats(params: {
   api_key_id?: number
   account_id?: number
   group_id?: number
+  request_id?: string
+  source?: string | null
   model?: string
   request_type?: UsageRequestType
   stream?: boolean
   native_compaction_v2?: boolean | null
+  billing_type?: number | null
+  billing_mode?: string | null
   upstream_model_mismatch?: boolean
   period?: string
   start_date?: string

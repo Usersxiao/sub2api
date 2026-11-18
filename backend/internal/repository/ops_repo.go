@@ -931,6 +931,10 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		args = append(args, p)
 		clauses = append(clauses, "e.platform = $"+itoa(len(args)))
 	}
+	if ep := strings.TrimSpace(filter.ExcludePlatform); ep != "" {
+		args = append(args, ep)
+		clauses = append(clauses, "COALESCE(e.platform, '') <> $"+itoa(len(args)))
+	}
 	if filter.GroupID != nil && *filter.GroupID > 0 {
 		args = append(args, *filter.GroupID)
 		clauses = append(clauses, "e.group_id = $"+itoa(len(args)))
@@ -986,7 +990,7 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 		clauses = append(clauses, "NOT (COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+"))")
 	}
 	// Exact correlation keys (preferred for request↔upstream linkage).
-	if rid := strings.TrimSpace(filter.RequestID); rid != "" {
+	if rid := strings.TrimPrefix(strings.TrimSpace(filter.RequestID), "rh_"); rid != "" {
 		args = append(args, rid)
 		clauses = append(clauses, "COALESCE(e.request_id,'') = $"+itoa(len(args)))
 	}

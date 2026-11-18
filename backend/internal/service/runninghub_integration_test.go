@@ -10,16 +10,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +45,7 @@ type fakeRun struct {
 	Nodes          []rhNode
 	Inst           string
 	AccessPassword string
+	WebhookURL     string
 }
 
 func newFakeRH() *fakeRH {
@@ -60,6 +63,15 @@ func (f *fakeRH) RoundTrip(r *http.Request) (*http.Response, error) {
 	reply := func(code int, msg string, data any) (*http.Response, error) {
 		b, _ := json.Marshal(map[string]any{"code": code, "msg": msg, "data": data})
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(b)), Header: http.Header{}}, nil
+	}
+	if r.Method == http.MethodGet {
+		hdr := http.Header{}
+		hdr.Set("Content-Type", "video/mp4")
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(bytes.NewReader([]byte("fake-mirrored-video-bytes"))),
+			Header:     hdr,
+		}, nil
 	}
 	if r.URL.Path == "/task/openapi/upload" {
 		if err := r.ParseMultipartForm(1 << 20); err != nil {
@@ -79,6 +91,7 @@ func (f *fakeRH) RoundTrip(r *http.Request) (*http.Response, error) {
 		NodeInfoList   []rhNode `json:"nodeInfoList"`
 		InstanceType   string   `json:"instanceType"`
 		AccessPassword string   `json:"accessPassword"`
+		WebhookURL     string   `json:"webhookUrl"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	switch r.URL.Path {
@@ -97,6 +110,7 @@ func (f *fakeRH) RoundTrip(r *http.Request) (*http.Response, error) {
 			Nodes:          body.NodeInfoList,
 			Inst:           body.InstanceType,
 			AccessPassword: body.AccessPassword,
+			WebhookURL:     body.WebhookURL,
 		})
 		return reply(0, "ok", map[string]string{"taskId": id})
 	case "/task/openapi/status":
@@ -141,6 +155,7 @@ var rhMigrationFiles = []string{
 	"246_runninghub_cover_url.sql",
 	"247_runninghub_workflow_category.sql",
 	"275_runninghub_p0_billing_and_security.sql",
+	"276_runninghub_p1_platform.sql",
 }
 
 func newRHEnv(t *testing.T) *rhEnv {
@@ -165,6 +180,34 @@ func newRHEnv(t *testing.T) *rhEnv {
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.ExecContext(ctx, `CREATE TABLE users (id BIGINT PRIMARY KEY, concurrency INT NOT NULL DEFAULT 5)`)
 	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		CREATE TABLE ops_error_logs (
+			id BIGSERIAL PRIMARY KEY,
+			request_id VARCHAR(128),
+			user_id BIGINT,
+			account_id BIGINT,
+			group_id BIGINT,
+			platform VARCHAR(64) NOT NULL DEFAULT '',
+			model VARCHAR(128) NOT NULL DEFAULT '',
+			requested_model VARCHAR(128) NOT NULL DEFAULT '',
+			request_path VARCHAR(256) NOT NULL DEFAULT '',
+			inbound_endpoint VARCHAR(256) NOT NULL DEFAULT '',
+			request_type SMALLINT,
+			error_phase VARCHAR(64) NOT NULL DEFAULT '',
+			error_type VARCHAR(64) NOT NULL DEFAULT '',
+			severity VARCHAR(16) NOT NULL DEFAULT 'error',
+			status_code INT NOT NULL DEFAULT 500,
+			is_business_limited BOOLEAN NOT NULL DEFAULT FALSE,
+			is_count_tokens BOOLEAN NOT NULL DEFAULT FALSE,
+			error_message TEXT NOT NULL DEFAULT '',
+			error_body TEXT NOT NULL DEFAULT '',
+			error_source VARCHAR(64) NOT NULL DEFAULT '',
+			error_owner VARCHAR(64) NOT NULL DEFAULT '',
+			upstream_status_code INT,
+			upstream_error_message TEXT,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`)
+	require.NoError(t, err)
 	for _, f := range rhMigrationFiles {
 		b, err := os.ReadFile("../../migrations/" + f)
 		require.NoError(t, err)
@@ -176,7 +219,9 @@ func newRHEnv(t *testing.T) *rhEnv {
 	s := NewRunningHubService(db)
 	s.baseURL = "http://rh.test"
 	s.httpClient = &http.Client{Transport: rh}
+	s.allowLoopbackOutputs = true
 	s.mediaDir = t.TempDir()
+	s.outputStorage = NewLocalRunningHubOutputStorage(t.TempDir(), []byte("test-rh-sign-key"), "")
 
 	env := &rhEnv{t: t, db: db, s: s, rh: rh, ctx: ctx, clock: time.Date(2026, 11, 19, 2, 0, 0, 0, time.UTC)}
 	s.now = func() time.Time {
@@ -311,7 +356,7 @@ func TestRHIT_SuccessPointMember1To1AndHoldFactor(t *testing.T) {
 
 	// Upstream returns consumer point-plan settleMode="POINT", chargedPoint="232.3", taskCostTime="1010".
 	e.rh.finish(e.upstreamID(task.ID), "SUCCESS",
-		`[{"fileUrl":"https://o/a.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"232.3","taskCostTime":"1010","consumeMoney":null,"consumeCoins":null}]`)
+		`[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/a.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"232.3","taskCostTime":"1010","consumeMoney":null,"consumeCoins":null}]`)
 	got, err := e.s.Query(e.ctx, 1, task.ID)
 	require.NoError(t, err)
 	require.Equal(t, rhStatusSuccess, got.Status)
@@ -331,7 +376,7 @@ func TestRHIT_SuccessPointMember1To1AndHoldFactor(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, taskZero.ReservedRH)
 	e.rh.finish(e.upstreamID(taskZero.ID), "SUCCESS",
-		`[{"fileUrl":"https://o/b.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"100"}]`)
+		`[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/b.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"100"}]`)
 	gotZero, err := e.s.Query(e.ctx, 1, taskZero.ID)
 	require.NoError(t, err)
 	require.Zero(t, *gotZero.ActualRH)
@@ -356,7 +401,7 @@ func TestRHIT_SuccessConsumerCoins(t *testing.T) {
 	require.Equal(t, rhStatusRunning, got.Status)
 	require.Nil(t, got.SettledAt)
 
-	e.rh.finish(e.upstreamID(task.ID), "SUCCESS", `[{"fileUrl":"https://o/a.mp4","fileType":"mp4","consumeCoins":"40"}]`)
+	e.rh.finish(e.upstreamID(task.ID), "SUCCESS", `[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/a.mp4","fileType":"mp4","consumeCoins":"40"}]`)
 	got, err = e.s.Query(e.ctx, 1, task.ID)
 	require.NoError(t, err)
 	require.Equal(t, rhStatusSuccess, got.Status)
@@ -425,7 +470,7 @@ func TestRHIT_FailedAndCancelledFollowUpstreamBilling(t *testing.T) {
 	got1, err := e.s.Query(e.ctx, 1, t1.ID)
 	require.NoError(t, err)
 	require.Equal(t, rhStatusFailed, got1.Status)
-	require.Equal(t, "CUDA out of memory", got1.Error)
+	require.Contains(t, got1.Error, "冻结积分已全额退回")
 	require.InDelta(t, 0, *got1.ActualRH, 1e-9)
 	require.InDelta(t, 500, e.credits(1), 1e-6)
 	require.Equal(t, 0, e.inFlight(acc))
@@ -653,6 +698,8 @@ func TestRHIT_RoundRobinAndOverflowToEnterprise(t *testing.T) {
 	e := newRHEnv(t)
 	e.settings(true, true, 1)
 	e.user(1, 1000)
+	_, err := e.db.ExecContext(e.ctx, `UPDATE users SET concurrency = 10 WHERE id = 1`)
+	require.NoError(t, err)
 	c1 := e.account("c1", RunningHubTierConsumer, 2)
 	c2 := e.account("c2", RunningHubTierConsumer, 2)
 	ent := e.account("e1", RunningHubTierEnterprise, 10)
@@ -669,53 +716,90 @@ func TestRHIT_RoundRobinAndOverflowToEnterprise(t *testing.T) {
 		[]string{e.rh.runs[0].Key, e.rh.runs[1].Key, e.rh.runs[2].Key, e.rh.runs[3].Key, e.rh.runs[4].Key, e.rh.runs[5].Key})
 }
 
-func TestRHIT_PoolBusyRefunds(t *testing.T) {
+func TestRHIT_PoolBusyQueuesAndReleasesHoldAfter30Min(t *testing.T) {
 	e := newRHEnv(t)
 	e.user(1, 100)
 	e.account("c1", RunningHubTierConsumer, 1)
 	e.workflow("app1", 30, rhTestNodes)
 
-	_, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	t1, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
 	require.NoError(t, err)
-	_, err = e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
-	require.ErrorIs(t, err, ErrRunningHubPoolBusy)
-	require.InDelta(t, 70, e.credits(1), 1e-6)
+	require.Equal(t, rhStatusRunning, t1.Status)
 
+	// Second task queues in P1 (status='waiting', stage='waiting', queue_position=1) while holding 30 pts (§3.5, §5.2).
+	t2, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	require.Equal(t, rhStatusWaiting, t2.Status)
+	require.Equal(t, rhStageWaiting, t2.Stage)
+	require.Equal(t, 1, t2.QueuePosition)
+	require.Greater(t, t2.EstimatedWaitSeconds, 0)
+	require.InDelta(t, 40, e.credits(1), 1e-6)
+
+	// Enterprise disabled by default -> enterprise account is NOT used while consumer_enabled=true, enterprise_enabled=false.
 	e.account("e1", RunningHubTierEnterprise, 5)
-	_, err = e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
-	require.ErrorIs(t, err, ErrRunningHubPoolBusy)
+	gotWaiting, err := e.s.Query(e.ctx, 1, t2.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusWaiting, gotWaiting.Status)
+
+	// After 30 minutes of pool unavailability, processQueueOnce releases t2's hold, fails with upstream_busy,
+	// and writes 1 P1 ops_error_logs entry (§3.5, §3.10, §3.12).
+	e.advanceClock(31 * time.Minute)
+	e.s.processQueueOnce(e.ctx)
+
+	gotExpired, err := e.s.Query(e.ctx, 1, t2.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusFailed, gotExpired.Status)
+	require.Equal(t, "upstream_busy", gotExpired.ErrorCode)
+	require.InDelta(t, 0, *gotExpired.ActualRH, 1e-9)
+	require.InDelta(t, 70, e.credits(1), 1e-6, "queued task hold released in full")
+
+	var errCount int
+	var errType, errSeverity string
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT COUNT(*), MAX(error_type), MAX(severity) FROM ops_error_logs WHERE platform='runninghub' AND request_id=$1`,
+		t2.ID).Scan(&errCount, &errType, &errSeverity))
+	require.Equal(t, 1, errCount)
+	require.Equal(t, RHErrorTypeUpstreamBusy, errType)
+	require.Equal(t, "P1", errSeverity)
 }
 
 func TestRHIT_ConcurrentSubmitsRespectMaxConcurrency(t *testing.T) {
 	e := newRHEnv(t)
 	e.user(1, 10000)
+	_, err := e.db.ExecContext(e.ctx, `UPDATE users SET concurrency = 30 WHERE id = 1`)
+	require.NoError(t, err)
 	acc := e.account("c1", RunningHubTierConsumer, 5)
 	e.workflow("app1", 1, rhTestNodes)
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	ok, busy := 0, 0
+	running, waiting := 0, 0
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+			tk, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
 			mu.Lock()
 			defer mu.Unlock()
-			if err == nil {
-				ok++
-			} else if errors.Is(err, ErrRunningHubPoolBusy) {
-				busy++
-			} else {
+			if err != nil {
 				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			switch tk.Status {
+			case rhStatusRunning:
+				running++
+			case rhStatusWaiting:
+				waiting++
+			default:
+				t.Errorf("unexpected status: %s", tk.Status)
 			}
 		}()
 	}
 	wg.Wait()
-	require.Equal(t, 5, ok)
-	require.Equal(t, 15, busy)
+	require.Equal(t, 5, running, "only max_concurrency=5 dispatched upstream")
+	require.Equal(t, 15, waiting, "remaining 15 queued locally")
 	require.Equal(t, 5, e.inFlight(acc))
-	require.InDelta(t, 10000-5, e.credits(1), 1e-6)
+	require.InDelta(t, 10000-20, e.credits(1), 1e-6)
 }
 
 func TestRHIT_InsufficientCredits(t *testing.T) {
@@ -829,7 +913,7 @@ func TestRHIT_SubmitValidation(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = e.s.Submit(e.ctx, 1, "hidden", RunningHubSubmitRequest{})
-	require.ErrorIs(t, err, ErrRunningHubNotFound, "disabled workflows are not runnable")
+	require.ErrorIs(t, err, ErrRunningHubAppUnavailable, "disabled workflows are not runnable")
 
 	_, err = e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{
 		Nodes: []RunningHubNodeOverride{{NodeID: "99", FieldName: "evil", FieldValue: "x"}}})
@@ -913,4 +997,420 @@ func TestRHIT_WorkflowCreateUpdateRefreshAndDriftBroken(t *testing.T) {
 
 	require.NoError(t, e.s.DeleteWorkflow(e.ctx, w.ID))
 	require.ErrorIs(t, e.s.DeleteWorkflow(e.ctx, w.ID), ErrRunningHubNotFound)
+}
+
+// ── P1: pool scheduling (605 pause, 421 requeue, earliest expiry, user & batch caps) ──
+
+func TestRHIT_P1_605AccountPauseSwitchAndZeroErrorLogs(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	a1 := e.account("c1", RunningHubTierConsumer, 3)
+	a2 := e.account("c2", RunningHubTierConsumer, 3)
+	e.rh.insufficient["key-c1"] = true
+	e.workflow("app1", 50, rhTestNodes)
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	require.Equal(t, rhStatusRunning, task.Status)
+	require.Len(t, e.rh.runs, 1)
+	require.Equal(t, "key-c2", e.rh.runs[0].Key)
+	require.Zero(t, e.inFlight(a1))
+	require.Equal(t, 1, e.inFlight(a2))
+
+	// Account 1 must be paused (paused_reason = '积分不足') and metric incremented, with ZERO ops_error_logs (§3.12).
+	var pausedReason string
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT COALESCE(paused_reason, '') FROM runninghub_accounts WHERE id = $1`, a1).
+		Scan(&pausedReason))
+	require.Equal(t, "积分不足", pausedReason)
+
+	metrics, err := e.s.GetObservabilityMetrics(e.ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, metrics.Upstream605Count, int64(1))
+
+	var errRows int
+	require.NoError(t, e.db.QueryRowContext(e.ctx, `SELECT COUNT(*) FROM ops_error_logs`).Scan(&errRows))
+	require.Zero(t, errRows, "605 rotation must NOT write ops_error_logs")
+}
+
+func TestRHIT_P1_421RequeueBackoffAndRecovery(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	acc := e.account("c1", RunningHubTierConsumer, 3)
+	e.rh.full["key-c1"] = true
+	e.workflow("app1", 50, rhTestNodes)
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	require.Equal(t, rhStatusWaiting, task.Status)
+	require.Zero(t, e.inFlight(acc))
+
+	metrics, err := e.s.GetObservabilityMetrics(e.ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, metrics.Upstream421Count, int64(1))
+
+	var errRows int
+	require.NoError(t, e.db.QueryRowContext(e.ctx, `SELECT COUNT(*) FROM ops_error_logs`).Scan(&errRows))
+	require.Zero(t, errRows, "421 requeue must NOT write ops_error_logs")
+
+	// Upstream queue frees up -> advance clock past backoff and process queue!
+	e.rh.mu.Lock()
+	e.rh.full["key-c1"] = false
+	e.rh.mu.Unlock()
+	e.advanceClock(15 * time.Second)
+	e.s.processQueueOnce(e.ctx)
+
+	e.rh.finish(e.upstreamID(task.ID), "SUCCESS", `[{"fileUrl":"u","settleMode":"POINT","chargedPoint":"45"}]`)
+	settled, err := e.s.Query(e.ctx, 1, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusSucceeded, settled.Status)
+	require.InDelta(t, 455, e.credits(1), 1e-6)
+}
+
+func TestRHIT_P1_EarliestMemberExpirySelectionAndLowPointsSkip(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	aLow := e.account("low-pts", RunningHubTierConsumer, 3)
+	aLate := e.account("late-exp", RunningHubTierConsumer, 3)
+	aSoon := e.account("soon-exp", RunningHubTierConsumer, 3)
+
+	now := e.s.nowUTC()
+	_, err := e.db.ExecContext(e.ctx,
+		`UPDATE runninghub_accounts SET point_balance = 20, member_expires_at = $2 WHERE id = $1`,
+		aLow, now.Add(2*24*time.Hour))
+	require.NoError(t, err)
+	_, err = e.db.ExecContext(e.ctx,
+		`UPDATE runninghub_accounts SET point_balance = 5000, member_expires_at = $2 WHERE id = $1`,
+		aLate, now.Add(25*24*time.Hour))
+	require.NoError(t, err)
+	_, err = e.db.ExecContext(e.ctx,
+		`UPDATE runninghub_accounts SET point_balance = 5000, member_expires_at = $2 WHERE id = $1`,
+		aSoon, now.Add(5*24*time.Hour))
+	require.NoError(t, err)
+
+	e.workflow("app1", 100, rhTestNodes)
+	_, err = e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	require.Len(t, e.rh.runs, 1)
+	require.Equal(t, "key-soon-exp", e.rh.runs[0].Key, "must skip low-pts account and pick earliest member_expires_at")
+}
+
+func TestRHIT_P1_PerUserConcurrencyAndBatchOneThirdCap(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 2000)
+	_, err := e.db.ExecContext(e.ctx, `UPDATE users SET concurrency = 5 WHERE id = 1`)
+	require.NoError(t, err)
+	// Total pool concurrency = 6 -> 1/3 cap per batch_id = 2 (§6)!
+	e.account("c1", RunningHubTierConsumer, 6)
+	e.workflow("app1", 10, rhTestNodes)
+
+	batchID := uuid.New().String()
+	var batchTasks []RunningHubTask
+	for i := 0; i < 4; i++ {
+		tk, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{BatchID: batchID})
+		require.NoError(t, err)
+		batchTasks = append(batchTasks, tk)
+	}
+	runningCnt, waitingCnt := 0, 0
+	for _, tk := range batchTasks {
+		if tk.Status == rhStatusRunning {
+			runningCnt++
+		} else if tk.Status == rhStatusWaiting {
+			waitingCnt++
+		}
+	}
+	require.Equal(t, 2, runningCnt, "batch_id may occupy at most 1/3 of pool concurrency (6/3 = 2)")
+	require.Equal(t, 2, waitingCnt)
+
+	// Per-user concurrency cap (D-10): lower user 1 concurrency to 2 -> another non-batch task must wait!
+	_, err = e.db.ExecContext(e.ctx, `UPDATE users SET concurrency = 2 WHERE id = 1`)
+	require.NoError(t, err)
+	extra, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	require.Equal(t, rhStatusWaiting, extra.Status, "per-user concurrency=2 reached -> queued locally")
+}
+
+// ── P1: webhook verification, 60s poller fallback, delayed outputs, S3 mirror & SSRF ──
+
+func TestRHIT_P1_WebhookSecretVerificationPollerFallbackAndSingleSettle(t *testing.T) {
+	e := newRHEnv(t)
+	_, err := e.s.UpdateSettings(e.ctx, RunningHubSettings{
+		ConsumerEnabled: true,
+		WebhookBaseURL:  "https://callback.example.com",
+	})
+	require.NoError(t, err)
+	e.user(1, 1000)
+	e.account("c1", RunningHubTierConsumer, 5)
+	e.workflow("app1", 100, rhTestNodes)
+
+	// Idempotent submit with idempotency_key returns the exact same task without double-holding!
+	t1, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{IdempotencyKey: "idem-1"})
+	require.NoError(t, err)
+	t1Dup, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{IdempotencyKey: "idem-1"})
+	require.NoError(t, err)
+	require.Equal(t, t1.ID, t1Dup.ID)
+	require.InDelta(t, 900, e.credits(1), 1e-6)
+
+	// Inspect webhookUrl sent to RunningHub and extract raw secret `s`.
+	require.Len(t, e.rh.runs, 1)
+	whURL, err := url.Parse(e.rh.runs[0].WebhookURL)
+	require.NoError(t, err)
+	rawSecret := whURL.Query().Get("s")
+	require.NotEmpty(t, rawSecret)
+
+	// DB stores only SHA-256 hash, never rawSecret!
+	var storedHash string
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT webhook_secret_hash FROM runninghub_tasks WHERE id = $1`, t1.ID).Scan(&storedHash))
+	require.NotEqual(t, rawSecret, storedHash)
+	require.Equal(t, hashWebhookSecret(rawSecret), storedHash)
+
+	// Wrong secret rejected with ErrRunningHubForbidden!
+	require.ErrorIs(t, e.s.VerifyAndHandleWebhook(e.ctx, t1.ID, "wrong-secret"), ErrRunningHubForbidden)
+
+	// Finish task upstream and race valid webhook + background poller: settles ONCE!
+	e.rh.finish(e.upstreamID(t1.ID), "SUCCESS", `[{"fileUrl":"u","settleMode":"POINT","chargedPoint":"65"}]`)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, e.s.VerifyAndHandleWebhook(e.ctx, t1.ID, rawSecret))
+	}()
+	go func() {
+		defer wg.Done()
+		e.s.settleOpenTasks()
+	}()
+	wg.Wait()
+	require.InDelta(t, 935, e.credits(1), 1e-6)
+
+	// Task 2: webhook lost -> background poller settleOpenTasks() settles it cleanly!
+	t2, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(t2.ID), "SUCCESS", `[{"fileUrl":"u","settleMode":"POINT","chargedPoint":"35"}]`)
+	e.s.settleOpenTasks()
+	got2, err := e.s.Query(e.ctx, 1, t2.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusSucceeded, got2.Status)
+	require.InDelta(t, 900, e.credits(1), 1e-6)
+}
+
+func TestRHIT_P1_DelayedEmptyOutputsRetriesThreeTimes(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	e.account("c1", RunningHubTierConsumer, 3)
+	e.workflow("app1", 50, rhTestNodes)
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+
+	// Upstream reports SUCCESS while outputs array is still empty (`[]`) (§5.2).
+	e.rh.finish(e.upstreamID(task.ID), "SUCCESS", `[]`)
+
+	// First two retries keep task running (not prematurely settled).
+	for attempt := 1; attempt <= 2; attempt++ {
+		got, err := e.s.Query(e.ctx, 1, task.ID)
+		require.NoError(t, err)
+		require.Equal(t, rhStatusRunning, got.Status, "attempt %d must wait for delayed outputs", attempt)
+		e.advanceClock(11 * time.Second)
+	}
+
+	// Now outputs arrive on 3rd check -> settles to succeeded!
+	e.rh.finish(e.upstreamID(task.ID), "SUCCESS",
+		`[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/out.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"42"}]`)
+	got, err := e.s.Query(e.ctx, 1, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusSucceeded, got.Status)
+	require.Len(t, got.Outputs, 1)
+	require.InDelta(t, 458, e.credits(1), 1e-6)
+}
+
+func TestRHIT_P1_S3MinIOMirrorPresignAndSSRFBlock(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	e.user(2, 500)
+	e.account("c1", RunningHubTierConsumer, 5)
+	e.workflow("app1", 50, rhTestNodes)
+
+	// In-process S3/MinIO-compatible server verifying PutObject without Expiration header (D-5).
+	var s3Mu sync.Mutex
+	s3Objects := map[string][]byte{}
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			require.Empty(t, r.Header.Get("x-amz-expiration"), "outputs must not set object expiration (D-5)")
+			b, _ := io.ReadAll(r.Body)
+			s3Mu.Lock()
+			s3Objects[r.URL.Path] = b
+			s3Mu.Unlock()
+			w.Header().Set("ETag", `"etag-1"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			s3Mu.Lock()
+			b, ok := s3Objects[r.URL.Path]
+			s3Mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer s3Srv.Close()
+
+	s3Store, err := NewS3RunningHubOutputStorage(config.EditingTemplateS3Config{
+		Endpoint:        s3Srv.URL,
+		Region:          "us-east-1",
+		Bucket:          "ad-templates",
+		AccessKeyID:     "minioadmin",
+		SecretAccessKey: "minioadmin",
+		ForcePathStyle:  true,
+	})
+	require.NoError(t, err)
+	e.s.outputStorage = s3Store
+
+	t1, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(t1.ID), "SUCCESS",
+		`[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/res.mp4","fileType":"mp4","settleMode":"POINT","chargedPoint":"30"}]`)
+	settled, err := e.s.Query(e.ctx, 1, t1.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusSucceeded, settled.Status)
+	require.Len(t, settled.Outputs, 1)
+	require.Empty(t, settled.Outputs[0].URL, "raw upstream URL must never be exposed once mirrored")
+	require.Contains(t, settled.Outputs[0].ObjectKey, "runninghub/outputs/2026/11/"+t1.ID+"/0.mp4")
+
+	// Owner gets presigned S3 URL; non-owner is rejected (§3.9).
+	signedURL, err := e.s.PresignTaskOutput(e.ctx, 1, t1.ID, 0)
+	require.NoError(t, err)
+	require.Contains(t, signedURL, "X-Amz-Signature=")
+	_, err = e.s.PresignTaskOutput(e.ctx, 2, t1.ID, 0)
+	require.ErrorIs(t, err, ErrRunningHubNotFound)
+
+	// SSRF host outside RunningHub allowlist is rejected across all retries, charging 0 points to user!
+	tSSRF, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(tSSRF.ID), "SUCCESS",
+		`[{"fileUrl":"https://169.254.169.254/latest/meta-data/iam","fileType":"mp4","settleMode":"POINT","chargedPoint":"30"}]`)
+	for i := 0; i <= rhOutputsEmptyRetry; i++ {
+		_, _ = e.s.Query(e.ctx, 1, tSSRF.ID)
+		e.advanceClock(11 * time.Second)
+	}
+	gotSSRF, err := e.s.Query(e.ctx, 1, tSSRF.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusFailed, gotSSRF.Status)
+	require.Equal(t, "output_mirror_failed", gotSSRF.ErrorCode)
+	require.Zero(t, *gotSSRF.ActualRH, "mirror/SSRF failure is platform-owned and charges 0 points")
+	require.InDelta(t, 470, e.credits(1), 1e-6)
+}
+
+// ── P1: point packages, order fulfillment idempotency, partial refund &ops_error_logs ──
+
+func TestRHIT_P1_PointPackageOrderIdempotencyPartialRefundAndExpiredReject(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 0)
+	e.account("c1", RunningHubTierConsumer, 3)
+	e.workflow("app1", 100, rhTestNodes)
+
+	// Seeded packages from 276_runninghub_p1_platform.sql must exist (体验包 / 标准包 / 进阶包).
+	pkgs, err := e.s.ListPointPackages(e.ctx, true)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(pkgs), 3)
+
+	// Create custom package with auto-derived price from point_cost_cny=0.010, point_markup=0.2 -> 0.012 CNY/pt.
+	pkg, err := e.s.CreatePointPackage(e.ctx, RunningHubPointPackageInput{
+		Name:   "测试包",
+		Points: 500,
+	})
+	require.NoError(t, err)
+	require.InDelta(t, 6.00, pkg.PriceCNY, 1e-6)
+	require.Equal(t, 31, pkg.ValidityDays)
+
+	// Fulfill order idempotently using order_id="ORD-2026-001".
+	bal1, lot1, err := e.s.GrantRHLot(e.ctx, 1, "purchase", "ORD-2026-001", "fulfill:ORD-2026-001", 500, 31, "购买测试包")
+	require.NoError(t, err)
+	bal2, lot2, err := e.s.GrantRHLot(e.ctx, 1, "purchase", "ORD-2026-001", "fulfill:ORD-2026-001", 500, 31, "购买测试包")
+	require.NoError(t, err)
+	require.Equal(t, lot1, lot2)
+	require.InDelta(t, 500, bal1, 1e-6)
+	require.InDelta(t, 500, bal2, 1e-6)
+
+	// Spend 200 points -> 300 unused points remain refundable!
+	tk, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(tk.ID), "SUCCESS", `[{"fileUrl":"u","settleMode":"POINT","chargedPoint":"200"}]`)
+	_, err = e.s.Query(e.ctx, 1, tk.ID)
+	require.NoError(t, err)
+	require.InDelta(t, 300, e.credits(1), 1e-6)
+
+	origPts, remPts, expired, err := e.s.InspectPurchaseLotRefund(e.ctx, 1, "ORD-2026-001")
+	require.NoError(t, err)
+	require.False(t, expired)
+	require.InDelta(t, 500, origPts, 1e-6)
+	require.InDelta(t, 300, remPts, 1e-6)
+
+	// Refund unused 300 points -> writes op='refund_purchase' and leaves 0 balance!
+	deducted, origOut, err := e.s.RefundPurchaseLot(e.ctx, 1, "ORD-2026-001", 0, "refund:ORD-2026-001", "用户申请退未使用积分")
+	require.NoError(t, err)
+	require.InDelta(t, 300, deducted, 1e-6)
+	require.InDelta(t, 500, origOut, 1e-6)
+	require.InDelta(t, 0, e.credits(1), 1e-6)
+
+	// Fulfill second order and advance past 31 days -> expired lot CANNOT be refunded (§3.11)!
+	_, _, err = e.s.GrantRHLot(e.ctx, 1, "purchase", "ORD-2026-002", "fulfill:ORD-2026-002", 200, 31, "过期订单")
+	require.NoError(t, err)
+	e.advanceClock(32 * 24 * time.Hour)
+	_, _, expired2, err := e.s.InspectPurchaseLotRefund(e.ctx, 1, "ORD-2026-002")
+	require.NoError(t, err)
+	require.True(t, expired2)
+	_, _, err = e.s.RefundPurchaseLot(e.ctx, 1, "ORD-2026-002", 0, "refund:ORD-2026-002", "尝试过期退款")
+	require.Error(t, err)
+}
+
+func TestRHIT_P1_FinalFailureWritesSingleRedactedOpsErrorLog(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	acc := e.account("secretpool", RunningHubTierConsumer, 3)
+	e.workflow("app1", 80, rhTestNodes)
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+
+	// Upstream fails and leaks the pool API key in failedReason -> must be redacted in upstream_error_message,
+	// never exposed in user error_message, and written ONCE even if Query is called repeatedly (§3.12)!
+	e.rh.finish(e.upstreamID(task.ID), "FAILED",
+		`{"failedReason":"ComfyUI crash with key-secretpool on node 284","settleMode":"POINT","chargedPoint":"0"}`)
+	for i := 0; i < 3; i++ {
+		_, err := e.s.Query(e.ctx, 1, task.ID)
+		require.NoError(t, err)
+	}
+
+	var cnt int
+	var platform, model, errPhase, errType, errOwner, userMsg, upMsg, errBody string
+	var accCol sql.NullInt64
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT COUNT(*), MAX(platform), MAX(model), MAX(error_phase), MAX(error_type),
+		        MAX(error_owner), MAX(error_message), MAX(COALESCE(upstream_error_message, '')),
+		        MAX(error_body), MAX(account_id)
+		 FROM ops_error_logs WHERE request_id = $1`, task.ID).
+		Scan(&cnt, &platform, &model, &errPhase, &errType, &errOwner, &userMsg, &upMsg, &errBody, &accCol))
+	require.Equal(t, 1, cnt, "must write exactly one ops_error_logs row per final failure")
+	require.Equal(t, "runninghub", platform)
+	require.Equal(t, "app1", model)
+	require.Equal(t, "upstream", errPhase)
+	require.Equal(t, RHErrorTypeTaskFailed, errType)
+	require.Equal(t, "provider", errOwner)
+	require.False(t, accCol.Valid, "gateway account_id column must stay NULL (§3.12)")
+	require.NotContains(t, userMsg, "ComfyUI")
+	require.NotContains(t, userMsg, "key-secretpool")
+	require.Contains(t, upMsg, "ComfyUI crash")
+	require.NotContains(t, upMsg, "key-secretpool", "secret key must be redacted from upstream_error_message")
+	require.Contains(t, errBody, fmt.Sprintf(`"pool_account_id":%d`, acc))
+
+	// User-facing redaction strips pool_account_id and pool_account_name!
+	redactedBody := RedactRunningHubUserErrorBody(errBody)
+	require.NotContains(t, redactedBody, "pool_account_id")
+	require.NotContains(t, redactedBody, "secretpool")
+	require.Contains(t, redactedBody, `"refunded":true`)
 }

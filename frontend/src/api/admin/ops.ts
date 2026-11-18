@@ -1099,6 +1099,8 @@ export type OpsErrorListQueryParams = {
   start_time?: string
   end_time?: string
   platform?: string
+  source?: string | null
+  request_id?: string
   group_id?: number | null
   account_id?: number | null
   user_id?: number

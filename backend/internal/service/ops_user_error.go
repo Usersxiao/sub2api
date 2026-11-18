@@ -13,6 +13,7 @@ import "time"
 type UserErrorRequest struct {
 	ID              int64     `json:"id"`
 	CreatedAt       time.Time `json:"created_at"`
+	RequestID       string    `json:"request_id,omitempty"`
 	Model           string    `json:"model"`
 	InboundEndpoint string    `json:"inbound_endpoint"`
 	StatusCode      int       `json:"status_code"`
@@ -52,12 +53,14 @@ func MapUserErrorCategory(phase, errType string) string {
 		switch errType {
 		case "rate_limit_error":
 			return "rate_limit"
-		case "billing_error", "subscription_error":
+		case "billing_error", "subscription_error", RHErrorTypeInsufficientPoint, RHErrorTypeDailyLimit:
 			return "quota"
-		case "invalid_request_error":
+		case "invalid_request_error", RHErrorTypeInvalidInput:
 			return "invalid_request"
 		case "cyber_policy":
 			return "cyber"
+		case RHErrorTypeAppUnavailable, RHErrorTypeUpstreamBusy:
+			return "service_unavailable"
 		}
 	}
 	return "other"
@@ -105,6 +108,7 @@ func ToUserErrorRequest(e *OpsErrorLog) *UserErrorRequest {
 	return &UserErrorRequest{
 		ID:              e.ID,
 		CreatedAt:       e.CreatedAt,
+		RequestID:       e.RequestID,
 		Model:           model,
 		InboundEndpoint: e.InboundEndpoint,
 		StatusCode:      e.StatusCode,
@@ -136,9 +140,13 @@ func ToUserErrorRequestDetail(e *OpsErrorLogDetail) *UserErrorRequestDetail {
 		return nil
 	}
 	base := ToUserErrorRequest(&e.OpsErrorLog)
+	body := e.ErrorBody
+	if e.Platform == "runninghub" {
+		body = RedactRunningHubUserErrorBody(body)
+	}
 	return &UserErrorRequestDetail{
 		UserErrorRequest:   *base,
-		ErrorBody:          e.ErrorBody,
+		ErrorBody:          body,
 		UpstreamStatusCode: e.UpstreamStatusCode,
 	}
 }

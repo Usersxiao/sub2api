@@ -29,6 +29,7 @@ func TestRHLive_FullFlow(t *testing.T) {
 	e := newRHEnv(t)
 	real := NewRunningHubService(nil)
 	e.s.baseURL, e.s.httpClient = real.baseURL, real.httpClient
+	e.s.allowLoopbackOutputs = false
 	e.settings(tier == RunningHubTierConsumer, tier == RunningHubTierEnterprise, 10)
 	e.user(1, 100000)
 	_, err := e.s.AddAccount(e.ctx, "live", tier, key, 3)

@@ -40,10 +40,11 @@ const (
 	OrderStatusRefundFailed      = "REFUND_FAILED"
 )
 
-// Order types distinguish balance recharges from subscription purchases.
+// Order types distinguish balance recharges, subscription purchases, and RunningHub point packages.
 const (
 	OrderTypeBalance      = "balance"
 	OrderTypeSubscription = "subscription"
+	OrderTypeRHPoints     = "rh_points"
 )
 
 // Entity statuses shared across users, groups, etc.
@@ -55,6 +56,7 @@ const (
 const (
 	DeductionTypeBalance      = "balance"
 	DeductionTypeSubscription = "subscription"
+	DeductionTypeRHPoints     = "rh_points"
 	DeductionTypeNone         = "none"
 )
 

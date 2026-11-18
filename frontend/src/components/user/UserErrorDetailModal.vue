@@ -46,7 +46,18 @@
         <!-- Platform -->
         <div>
           <span class="font-medium text-gray-500 dark:text-dark-400">{{ t('usage.errors.platform') }}</span>
-          <p class="mt-0.5 text-gray-900 dark:text-dark-100">{{ detail.platform || '-' }}</p>
+          <p class="mt-0.5 text-gray-900 dark:text-dark-100">
+            <span
+              v-if="detail.platform === 'runninghub'"
+              class="inline-flex items-center rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+            >{{ t('usage.aiAppBadge') }}</span>
+            <span v-else>{{ detail.platform || '-' }}</span>
+          </p>
+        </div>
+        <!-- Task / Request ID -->
+        <div v-if="detail.request_id">
+          <span class="font-medium text-gray-500 dark:text-dark-400">{{ t('admin.usage.taskOrRequestId') }}</span>
+          <p class="mt-0.5 font-mono text-xs text-gray-900 dark:text-dark-100 break-all">{{ detail.request_id }}</p>
         </div>
         <!-- Upstream status code -->
         <div v-if="detail.upstream_status_code != null">

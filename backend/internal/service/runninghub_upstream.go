@@ -133,31 +133,67 @@ func (s *RunningHubService) fetchAppDetail(ctx context.Context, key, webappID st
 	return d, nil
 }
 
-// fetchAppNodes reads the default nodeInfoList of a webapp via apiCallDemo.
-func (s *RunningHubService) fetchAppNodes(ctx context.Context, key, webappID string) ([]rhNode, error) {
+// rhAppDemo captures additional metadata returned by /api/webapp/apiCallDemo.
+type rhAppDemo struct {
+	WebappName      string   `json:"webappName"`
+	Description     string   `json:"description"`
+	AccessEncrypted bool     `json:"accessEncrypted"`
+	Curl            string   `json:"curl"`
+	NodeInfoList    []rhNode `json:"nodeInfoList"`
+}
+
+func (d rhAppDemo) instanceTypeFromCurl() string {
+	idx := strings.Index(d.Curl, `"instanceType"`)
+	if idx < 0 {
+		return ""
+	}
+	rest := d.Curl[idx+len(`"instanceType"`):]
+	colon := strings.IndexByte(rest, ':')
+	if colon < 0 {
+		return ""
+	}
+	rest = strings.TrimSpace(rest[colon+1:])
+	if len(rest) < 2 || rest[0] != '"' {
+		return ""
+	}
+	end := strings.IndexByte(rest[1:], '"')
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(rest[1 : 1+end])
+}
+
+func (s *RunningHubService) fetchAppDemo(ctx context.Context, key, webappID string) (rhAppDemo, error) {
 	q := url.Values{"apiKey": {key}, "webappId": {webappID}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"/api/webapp/apiCallDemo?"+q.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return rhAppDemo{}, err
 	}
 	res, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s", redactRHString(err.Error(), key))
+		return rhAppDemo{}, fmt.Errorf("%s", redactRHString(err.Error(), key))
 	}
 	env, err := s.decodeEnvelope(res)
 	if err != nil {
-		return nil, err
+		return rhAppDemo{}, err
 	}
-	var data struct {
-		NodeInfoList []rhNode `json:"nodeInfoList"`
-	}
+	var data rhAppDemo
 	if err := json.Unmarshal(env.Data, &data); err != nil {
-		return nil, fmt.Errorf("RunningHub apiCallDemo: %w", err)
+		return rhAppDemo{}, fmt.Errorf("RunningHub apiCallDemo: %w", err)
 	}
 	if data.NodeInfoList == nil {
 		data.NodeInfoList = []rhNode{}
 	}
-	return data.NodeInfoList, nil
+	return data, nil
+}
+
+// fetchAppNodes reads the default nodeInfoList of a webapp via apiCallDemo.
+func (s *RunningHubService) fetchAppNodes(ctx context.Context, key, webappID string) ([]rhNode, error) {
+	demo, err := s.fetchAppDemo(ctx, key, webappID)
+	if err != nil {
+		return nil, err
+	}
+	return demo.NodeInfoList, nil
 }
 
 // rhAccountStatus holds /uc/openapi/accountStatus fields (§2.1).
@@ -168,7 +204,8 @@ type rhAccountStatus struct {
 }
 
 func (s *RunningHubService) fetchAccountStatus(ctx context.Context, key string) (rhAccountStatus, error) {
-	env, err := s.upstreamPost(ctx, "/uc/openapi/accountStatus", key, map[string]any{"apiKey": key})
+	// Live RunningHub /uc/openapi/accountStatus reads lowercase "apikey"; send both for compatibility.
+	env, err := s.upstreamPost(ctx, "/uc/openapi/accountStatus", key, map[string]any{"apikey": key, "apiKey": key})
 	if err != nil {
 		return rhAccountStatus{}, err
 	}
@@ -242,11 +279,18 @@ type rhOutputs struct {
 }
 
 type RunningHubOutputFile struct {
-	URL       string `json:"url"`
-	FileType  string `json:"file_type"`
-	NodeID    string `json:"node_id,omitempty"`
-	ObjectKey string `json:"object_key,omitempty"`
-	SizeBytes int64  `json:"size_bytes,omitempty"`
+	Index           int      `json:"index"`
+	URL             string   `json:"url,omitempty"`
+	DownloadURL     string   `json:"download_url,omitempty"`
+	FileType        string   `json:"file_type"`
+	MimeType        string   `json:"mime_type,omitempty"`
+	NodeID          string   `json:"node_id,omitempty"`
+	ObjectKey       string   `json:"object_key,omitempty"`
+	SizeBytes       int64    `json:"size_bytes,omitempty"`
+	SHA256          string   `json:"sha256,omitempty"`
+	DurationSeconds *float64 `json:"duration_seconds,omitempty"`
+	Width           *int     `json:"width,omitempty"`
+	Height          *int     `json:"height,omitempty"`
 }
 
 func parseRHOutputs(data json.RawMessage) rhOutputs {

@@ -287,11 +287,16 @@ type UsageLogFilters struct {
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
+	// Source filters usage records by origin (§3.12): "" / "all" | "model" | "ai_app".
+	Source string
+	// Cursor enables keyset cursor pagination over (created_at, id) across merged usage sources (§3.12).
+	Cursor string
 }
 
 // UsageStats represents usage statistics
 type UsageStats struct {
 	TotalRequests            int64          `json:"total_requests"`
+	AIAppRequests            int64          `json:"ai_app_requests,omitempty"`
 	TotalInputTokens         int64          `json:"total_input_tokens"`
 	TotalOutputTokens        int64          `json:"total_output_tokens"`
 	TotalCacheTokens         int64          `json:"total_cache_tokens"`
@@ -301,6 +306,8 @@ type UsageStats struct {
 	TotalCost                float64        `json:"total_cost"`
 	TotalActualCost          float64        `json:"total_actual_cost"`
 	TotalAccountCost         *float64       `json:"total_account_cost,omitempty"`
+	TotalPointsCharged       float64        `json:"total_points_charged"`
+	TotalUpstreamPoints      *float64       `json:"total_upstream_points,omitempty"`
 	AverageDurationMs        float64        `json:"average_duration_ms"`
 	Endpoints                []EndpointStat `json:"endpoints,omitempty"`
 	UpstreamEndpoints        []EndpointStat `json:"upstream_endpoints,omitempty"`

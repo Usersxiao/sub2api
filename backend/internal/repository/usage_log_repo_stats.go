@@ -654,8 +654,19 @@ func (r *usageLogRepository) GetGlobalStats(ctx context.Context, startTime, endT
 	return stats, nil
 }
 
-// GetStatsWithFilters gets usage statistics with optional filters
+// GetStatsWithFilters gets usage statistics with optional filters, keeping USD model
+// spend and RunningHub AI app points strictly separate (§3.12).
 func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	if !modelMatchesUsageFilters(filters) {
+		stats := &UsageStats{}
+		zeroAcc := 0.0
+		stats.TotalAccountCost = &zeroAcc
+		if err := r.mergeAIAppStats(ctx, stats, filters); err != nil {
+			return nil, err
+		}
+		return stats, nil
+	}
+
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -821,6 +832,10 @@ func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters Us
 
 	stats.TotalAccountCost = &totalAccountCost
 	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+
+	if err := r.mergeAIAppStats(ctx, stats, filters); err != nil {
+		return nil, err
+	}
 
 	return stats, nil
 }

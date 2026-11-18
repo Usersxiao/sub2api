@@ -22,11 +22,12 @@ type Response struct {
 
 // PaginatedData 分页数据格式（匹配前端期望）
 type PaginatedData struct {
-	Items    any   `json:"items"`
-	Total    int64 `json:"total"`
-	Page     int   `json:"page"`
-	PageSize int   `json:"page_size"`
-	Pages    int   `json:"pages"`
+	Items      any    `json:"items"`
+	Total      int64  `json:"total"`
+	Page       int    `json:"page"`
+	PageSize   int    `json:"page_size"`
+	Pages      int    `json:"pages"`
+	NextCursor string `json:"next_cursor,omitempty"`
 }
 
 // Success 返回成功响应
@@ -122,17 +123,23 @@ func InternalError(c *gin.Context, message string) {
 
 // Paginated 返回分页数据
 func Paginated(c *gin.Context, items any, total int64, page, pageSize int) {
+	PaginatedWithCursor(c, items, total, page, pageSize, "")
+}
+
+// PaginatedWithCursor 返回分页数据并附带可选游标
+func PaginatedWithCursor(c *gin.Context, items any, total int64, page, pageSize int, nextCursor string) {
 	pages := int(math.Ceil(float64(total) / float64(pageSize)))
 	if pages < 1 {
 		pages = 1
 	}
 
 	Success(c, PaginatedData{
-		Items:    items,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
-		Pages:    pages,
+		Items:      items,
+		Total:      total,
+		Page:       page,
+		PageSize:   pageSize,
+		Pages:      pages,
+		NextCursor: nextCursor,
 	})
 }
 

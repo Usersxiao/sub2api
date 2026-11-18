@@ -242,12 +242,12 @@ export async function getByDateRange(
 }
 
 /**
- * Get detailed usage log by ID
- * @param id - Usage log ID
+ * Get detailed usage log by ID (numeric model log ID or rh_<uuid> AI app task ID)
+ * @param id - Usage log ID or AI app record ID
  * @returns Usage log details
  */
-export async function getById(id: number): Promise<UsageLog> {
-  const { data } = await apiClient.get<UsageLog>(`/usage/${id}`)
+export async function getById(id: number | string): Promise<UsageLog> {
+  const { data } = await apiClient.get<UsageLog>(`/usage/${encodeURIComponent(String(id))}`)
   return data
 }
 

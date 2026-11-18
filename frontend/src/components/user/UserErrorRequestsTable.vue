@@ -15,8 +15,22 @@
         @rowClick="(row) => openDetail(row.id)"
       >
         <template #cell-model="{ row }">
-          <span v-if="row.model" class="text-sm font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
-          <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+          <div class="space-y-0.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-if="row.platform === 'runninghub'"
+                data-testid="ai-app-error-badge"
+                class="inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+              >
+                {{ t('usage.aiAppBadge') }}
+              </span>
+              <span v-if="row.model" class="text-sm font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+              <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+            </div>
+            <div v-if="row.request_id" class="font-mono text-[11px] text-gray-400 truncate max-w-[180px]" :title="row.request_id">
+              #{{ row.request_id }}
+            </div>
+          </div>
         </template>
 
         <template #cell-key_name="{ row }">
@@ -75,7 +89,13 @@
         </template>
 
         <template #cell-platform="{ row }">
-          <span class="text-sm text-gray-900 dark:text-white">{{ row.platform || '-' }}</span>
+          <span
+            v-if="row.platform === 'runninghub'"
+            class="inline-flex items-center rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+          >
+            {{ t('usage.aiAppBadge') }}
+          </span>
+          <span v-else class="text-sm text-gray-900 dark:text-white">{{ row.platform || '-' }}</span>
         </template>
 
         <template #cell-client_ip="{ row }">

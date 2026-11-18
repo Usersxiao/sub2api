@@ -36,6 +36,15 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if !cfg.Enabled {
 		return nil, infraerrors.Forbidden("PAYMENT_DISABLED", "payment system is disabled")
 	}
+	var rhPkg *RunningHubPointPackage
+	if req.OrderType == payment.OrderTypeRHPoints {
+		pkg, perr := s.validateRHPointsOrder(ctx, req)
+		if perr != nil {
+			return nil, perr
+		}
+		rhPkg = pkg
+		req.rhPackage = pkg
+	}
 	plan, err := s.validateOrderInput(ctx, req, cfg)
 	if err != nil {
 		return nil, err
@@ -67,6 +76,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if plan != nil {
 		orderAmount = plan.Price
 		limitAmount = plan.Price
+	} else if rhPkg != nil {
+		orderAmount = rhPkg.PriceCNY
+		limitAmount = rhPkg.PriceCNY
 	} else if req.OrderType == payment.OrderTypeBalance {
 		// 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
 		quote := quoteRechargeBonus(cfg, req.Amount, methodCurrency)
@@ -128,6 +140,13 @@ func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrder
 		}
 	case payment.OrderTypeSubscription:
 		return s.validateSubOrder(ctx, req)
+	case payment.OrderTypeRHPoints:
+		if req.rhPackage == nil {
+			if _, err := s.validateRHPointsOrder(ctx, req); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
 	default:
 		return nil, infraerrors.BadRequest("INVALID_ORDER_TYPE", "unsupported order type")
 	}
@@ -139,6 +158,23 @@ func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrder
 			WithMetadata(map[string]string{"min": fmt.Sprintf("%.2f", cfg.MinAmount), "max": fmt.Sprintf("%.2f", cfg.MaxAmount)})
 	}
 	return nil, nil
+}
+
+func (s *PaymentService) validateRHPointsOrder(ctx context.Context, req CreateOrderRequest) (*RunningHubPointPackage, error) {
+	if s.rhCreditsGranter == nil {
+		return nil, infraerrors.ServiceUnavailable("RH_POINTS_UNAVAILABLE", "RunningHub points service is not configured")
+	}
+	if req.PlanID <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_INPUT", "rh_points order requires package_id")
+	}
+	pkg, err := s.rhCreditsGranter.GetPointPackage(ctx, req.PlanID)
+	if err != nil || !pkg.Enabled {
+		return nil, infraerrors.NotFound("PACKAGE_NOT_AVAILABLE", "积分包不存在或已下架")
+	}
+	if pkg.SalePaused {
+		return nil, infraerrors.Forbidden("PACKAGE_SALE_PAUSED", "当前积分包暂时停售，请稍后再试")
+	}
+	return &pkg, nil
 }
 
 func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRequest) (*dbent.SubscriptionPlan, error) {
@@ -160,6 +196,7 @@ func (s *PaymentService) validateSubOrder(ctx context.Context, req CreateOrderRe
 }
 
 func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderRequest, user *User, plan *dbent.SubscriptionPlan, cfg *PaymentConfig, orderAmount, limitAmount, feeRate, payAmount, bonusAmount float64, sel *payment.InstanceSelection) (*dbent.PaymentOrder, error) {
+	rhPkg := req.rhPackage
 	tx, err := s.entClient.Tx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin transaction: %w", err)
@@ -214,11 +251,24 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	if selectedProviderKey != "" {
 		b.SetProviderKey(selectedProviderKey)
 	}
+	if rhPkg != nil {
+		if providerSnapshot == nil {
+			providerSnapshot = map[string]any{"schema_version": 2}
+		}
+		providerSnapshot["rh_package_id"] = rhPkg.ID
+		providerSnapshot["rh_package_name"] = rhPkg.Name
+		providerSnapshot["rh_points"] = rhPkg.Points
+		providerSnapshot["rh_bonus_points"] = rhPkg.BonusPoints
+		providerSnapshot["rh_total_points"] = rhPkg.TotalPoints
+		providerSnapshot["rh_validity_days"] = rhPkg.ValidityDays
+	}
 	if providerSnapshot != nil {
 		b.SetProviderSnapshot(providerSnapshot)
 	}
 	if plan != nil {
 		b.SetPlanID(plan.ID).SetSubscriptionGroupID(plan.GroupID).SetSubscriptionDays(psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit))
+	} else if rhPkg != nil {
+		b.SetPlanID(rhPkg.ID).SetSubscriptionDays(rhPkg.ValidityDays)
 	}
 	order, err := b.Save(ctx)
 	if err != nil {
@@ -409,6 +459,7 @@ func (s *PaymentService) usesOfficialWxpayVisibleMethod(ctx context.Context) boo
 }
 
 func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.PaymentOrder, req CreateOrderRequest, cfg *PaymentConfig, limitAmount float64, payAmountStr string, payAmount float64, plan *dbent.SubscriptionPlan, sel *payment.InstanceSelection) (*CreateOrderResponse, error) {
+	rhPkg := req.rhPackage
 	prov, err := provider.CreateProvider(sel.ProviderKey, sel.InstanceID, sel.Config)
 	if err != nil {
 		slog.Error("[PaymentService] CreateProvider failed", "provider", sel.ProviderKey, "instance", sel.InstanceID, "error", err)
@@ -425,6 +476,9 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 			WithMetadata(map[string]string{"provider": sel.ProviderKey, "instance_id": sel.InstanceID})
 	}
 	subject := s.buildPaymentSubject(plan, limitAmount, cfg, sel)
+	if rhPkg != nil {
+		subject = applyPaymentProductNameAffix("AI 应用积分包 "+rhPkg.Name, cfg)
+	}
 	outTradeNo := order.OutTradeNo
 	canonicalReturnURL, err := CanonicalizeReturnURL(req.ReturnURL, req.SrcHost, req.SrcURL)
 	if err != nil {

@@ -693,8 +693,24 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 	if requestedModel == "" {
 		requestedModel = l.Model
 	}
+	source := l.Source
+	if source == "" {
+		source = "model"
+	}
+	recordID := l.RecordID
+	if recordID == "" && l.ID > 0 {
+		recordID = strconv.FormatInt(l.ID, 10)
+	}
 	return UsageLog{
 		ID:                        l.ID,
+		Source:                    source,
+		RecordID:                  recordID,
+		AppID:                     l.AppID,
+		PointsCharged:             l.PointsCharged,
+		TaskStatus:                l.TaskStatus,
+		InputsSummary:             l.InputsSummary,
+		TaskOutputs:               l.TaskOutputs,
+		TaskLedger:                l.TaskLedger,
 		UserID:                    l.UserID,
 		APIKeyID:                  l.APIKeyID,
 		AccountID:                 l.AccountID,
@@ -737,6 +753,9 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		ImageSizeSource:           l.ImageSizeSource,
 		ImageSizeBreakdown:        l.ImageSizeBreakdown,
 		MediaType:                 l.MediaType,
+		VideoCount:                l.VideoCount,
+		VideoResolution:           l.VideoResolution,
+		VideoDurationSeconds:      l.VideoDurationSeconds,
 		UserAgent:                 l.UserAgent,
 		IPAddress:                 l.IPAddress,
 		SessionID:                 l.SessionID,
@@ -782,6 +801,9 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 		AccountStatsCost:        l.AccountStatsCost,
 		IPAddress:               l.IPAddress,
 		Account:                 AccountSummaryFromService(l.Account),
+		UpstreamPoints:          l.UpstreamPoints,
+		PoolAccountID:           l.PoolAccountID,
+		PoolAccountName:         l.PoolAccountName,
 	}
 }
 

@@ -69,6 +69,27 @@
       <div class="card p-6">
         <div class="flex flex-wrap items-end justify-between gap-4">
           <div v-if="activeTab === 'errors'" class="flex flex-1 flex-wrap items-end gap-4">
+            <div class="w-full sm:w-auto sm:min-w-[160px]">
+              <label class="input-label">{{ t('admin.usage.sourceFilter') }}</label>
+              <Select v-model="errorFilter.source" :options="sourceOptions" @change="applyErrorFilters" />
+            </div>
+            <div class="relative w-full sm:w-auto sm:min-w-[200px]">
+              <label class="input-label">{{ t('admin.usage.taskOrRequestId') }}</label>
+              <input
+                v-model.trim="errorFilter.request_id"
+                type="text"
+                class="input pr-8 font-mono text-xs"
+                :placeholder="t('admin.usage.taskOrRequestIdPlaceholder')"
+                @keydown.enter.prevent="applyErrorFilters"
+                @change="applyErrorFilters"
+              />
+              <button
+                v-if="errorFilter.request_id"
+                type="button"
+                class="absolute right-2 top-9 text-gray-400"
+                @click="errorFilter.request_id = ''; applyErrorFilters()"
+              >✕</button>
+            </div>
             <div class="w-full sm:w-auto sm:min-w-[220px]">
               <label class="input-label">{{ t('usage.errors.keyName') }}</label>
               <Select v-model="errorFilter.api_key_id" :options="errorKeyOptions" @change="applyErrorFilters" />
@@ -95,6 +116,27 @@
             </div>
           </div>
           <div v-else class="flex flex-1 flex-wrap items-end gap-4">
+            <div class="w-full sm:w-auto sm:min-w-[160px]">
+              <label class="input-label">{{ t('admin.usage.sourceFilter') }}</label>
+              <Select v-model="filters.source" :options="sourceOptions" @change="applyFilters" />
+            </div>
+            <div class="relative w-full sm:w-auto sm:min-w-[200px]">
+              <label class="input-label">{{ t('admin.usage.taskOrRequestId') }}</label>
+              <input
+                v-model.trim="filters.request_id"
+                type="text"
+                class="input pr-8 font-mono text-xs"
+                :placeholder="t('admin.usage.taskOrRequestIdPlaceholder')"
+                @keydown.enter.prevent="applyFilters"
+                @change="applyFilters"
+              />
+              <button
+                v-if="filters.request_id"
+                type="button"
+                class="absolute right-2 top-9 text-gray-400"
+                @click="filters.request_id = ''; applyFilters()"
+              >✕</button>
+            </div>
             <div class="w-full sm:w-auto sm:min-w-[220px]">
               <label class="input-label">{{ t('usage.apiKeyFilter') }}</label>
               <Select v-model="filters.api_key_id" :options="apiKeyOptions" @change="applyFilters" />
@@ -187,6 +229,7 @@
           default-sort-key="created_at"
           default-sort-order="desc"
           @sort="handleSort"
+          @requestIdClick="handleRequestIdClick"
           @ipGeoBatchFailed="handleIpGeoBatchFailed"
         />
 
@@ -221,6 +264,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
@@ -256,6 +300,7 @@ import type { Column } from '@/components/common/types'
 import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
 
 const { t } = useI18n()
+const route = useRoute()
 const appStore = useAppStore()
 
 type DistributionMetric = 'tokens' | 'actual_cost'
@@ -282,7 +327,16 @@ const errorPageSize = ref(20)
 const errorSortBy = ref('created_at')
 const errorSortOrder = ref<'asc' | 'desc'>('desc')
 const errorTotal = ref(0)
-const errorFilter = ref<{ model: string | null; category: string; api_key_id: number | null; status_code: number | null }>({
+const errorFilter = ref<{
+  source: string | null
+  request_id: string
+  model: string | null
+  category: string
+  api_key_id: number | null
+  status_code: number | null
+}>({
+  source: null,
+  request_id: '',
   model: '',
   category: '',
   api_key_id: null,
@@ -361,6 +415,8 @@ const errorViewEnabled = computed(() => appStore.cachedPublicSettings?.allow_use
 const filters = ref<UsageQueryParams>({
   start_date: startDate.value,
   end_date: endDate.value,
+  source: null,
+  request_id: '',
   request_type: undefined,
   native_compaction_v2: null,
   billing_type: null,
@@ -399,12 +455,18 @@ const billingTypeOptions = computed<SelectOption[]>(() => [
   { value: 0, label: t('admin.usage.billingTypeBalance') },
   { value: 1, label: t('admin.usage.billingTypeSubscription') },
 ])
+const sourceOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('admin.usage.sourceAll') },
+  { value: 'model', label: t('admin.usage.sourceModel') },
+  { value: 'ai_app', label: t('admin.usage.sourceAiApp') },
+])
 const billingModeOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allBillingModes') },
   { value: 'token', label: t('admin.usage.billingModeToken') },
   { value: 'per_request', label: t('admin.usage.billingModePerRequest') },
   { value: 'image', label: t('admin.usage.billingModeImage') },
   { value: 'video', label: t('admin.usage.billingModeVideo') },
+  { value: 'rh_points', label: t('admin.usage.billingModeRhPoints') },
 ])
 
 const apiKeys = ref<ApiKey[]>([])
@@ -564,6 +626,8 @@ const resetFilters = () => {
   filters.value = {
     start_date: range.start,
     end_date: range.end,
+    source: null,
+    request_id: '',
     request_type: undefined,
     native_compaction_v2: null,
     billing_type: null,
@@ -572,9 +636,15 @@ const resetFilters = () => {
   granularity.value = getGranularityForRange(range.start, range.end)
   applyFilters()
   if (activeTab.value === 'errors') {
-    errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null }
+    errorFilter.value = { source: null, request_id: '', model: '', category: '', api_key_id: null, status_code: null }
     applyErrorFilters()
   }
+}
+
+const handleRequestIdClick = (requestId: string) => {
+  filters.value.request_id = requestId
+  errorFilter.value.request_id = requestId
+  applyFilters()
 }
 
 const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
@@ -858,6 +928,8 @@ const loadErrors = async () => {
       page_size: errorPageSize.value,
       start_date: startDate.value,
       end_date: endDate.value,
+      source: errorFilter.value.source || undefined,
+      request_id: errorFilter.value.request_id.trim() || undefined,
       model: (errorFilter.value.model ?? '').trim() || undefined,
       category: errorFilter.value.category || undefined,
       api_key_id: errorFilter.value.api_key_id ?? undefined,
@@ -898,12 +970,63 @@ const switchToErrors = () => {
   if (errorRows.value.length === 0) void loadErrors()
 }
 
-onMounted(() => {
+const pickSingleQuery = (val: unknown): string | undefined => {
+  if (Array.isArray(val)) return val.find((x): x is string => typeof x === 'string' && x.trim().length > 0)?.trim()
+  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : undefined
+}
+
+const applyRouteQuery = () => {
+  const query = route?.query
+  if (!query) return
+  const qSource = pickSingleQuery(query.source)
+  const qReqId = pickSingleQuery(query.request_id) ?? pickSingleQuery(query.task_id)
+  const qTab = pickSingleQuery(query.tab)
+  const qStart = pickSingleQuery(query.start_date)
+  const qEnd = pickSingleQuery(query.end_date)
+
+  if (qStart) startDate.value = qStart
+  if (qEnd) endDate.value = qEnd
+  // If jumping directly by task/request ID without explicit dates, widen to 31 days so older tasks are found.
+  if (qReqId && !qStart && !qEnd) {
+    const end = new Date()
+    const start = new Date(end.getTime() - 31 * 24 * 60 * 60 * 1000)
+    startDate.value = formatLocalDate(start)
+    endDate.value = formatLocalDate(end)
+  }
+  filters.value.start_date = startDate.value
+  filters.value.end_date = endDate.value
+
+  if (qSource === 'model' || qSource === 'ai_app') {
+    filters.value.source = qSource
+    errorFilter.value.source = qSource
+  }
+  if (qReqId) {
+    filters.value.request_id = qReqId
+    errorFilter.value.request_id = qReqId
+  }
+  if (qTab === 'errors' && errorViewEnabled.value) {
+    activeTab.value = 'errors'
+  }
+  granularity.value = getGranularityForRange(startDate.value, endDate.value)
+}
+
+onMounted(async () => {
   loadSavedColumns()
   loadSavedErrColumns()
+  applyRouteQuery()
   document.addEventListener('click', handleColumnClickOutside)
   void loadFilterOptions()
   refreshData()
+  // When deep-linking by request_id without explicit tab, auto-fallback to errors tab if usage has 0 rows.
+  if (filters.value.request_id && activeTab.value === 'usage' && errorViewEnabled.value) {
+    await loadLogs()
+    if (usageLogs.value.length === 0) {
+      await loadErrors()
+      if (errorRows.value.length > 0) {
+        activeTab.value = 'errors'
+      }
+    }
+  }
 })
 
 onUnmounted(() => {

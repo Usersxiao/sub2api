@@ -494,6 +494,7 @@ export interface PaginatedResponse<T> {
   page: number
   page_size: number
   pages: number
+  next_cursor?: string
 }
 
 // ==================== UI State Types ====================
@@ -1828,6 +1829,32 @@ export interface UsageLog {
   // 计费模式
   billing_mode?: string | null
 
+  // 视频与 AI 应用生成记录字段（§3.12）
+  video_count?: number
+  video_resolution?: string | null
+  video_duration_seconds?: number | null
+  source?: 'model' | 'ai_app' | string
+  record_id?: string
+  app_id?: string
+  points_charged?: number | null
+  status?: string
+  inputs_summary?: Record<string, unknown>
+  outputs?: Array<{
+    url: string
+    fileType?: string
+    width?: number
+    height?: number
+    durationSeconds?: number
+  }>
+  credit_ledger?: Array<{
+    id: number
+    op: string
+    amount: number
+    balance_after: number
+    created_at: string
+    note?: string
+  }>
+
   created_at: string
 
   user?: User
@@ -1860,6 +1887,11 @@ export interface AdminUsageLog extends UsageLog {
 
   // 最小账号信息（仅管理员接口返回）
   account?: UsageLogAccountSummary
+
+  // AI 应用管理员专属字段：上游积分与号池账号（§3.12）
+  upstream_points?: number | null
+  pool_account_id?: number | null
+  pool_account_name?: string | null
 }
 
 export interface UsageCleanupFilters {
@@ -1998,6 +2030,8 @@ export interface UsageStatsResponse {
   total_tokens: number
   total_cost: number // 标准计费
   total_actual_cost: number // 实际扣除
+  total_points_charged?: number // AI 应用实收积分汇总（与美元余额分开统计）
+  ai_app_requests?: number // AI 应用请求数
   average_duration_ms: number
   models?: Record<string, number>
   endpoints?: EndpointStat[]
@@ -2191,6 +2225,7 @@ export interface ExtendSubscriptionRequest {
 export interface UserErrorRequest {
   id: number
   created_at: string
+  request_id?: string
   model: string
   inbound_endpoint: string
   status_code: number
@@ -2218,6 +2253,8 @@ export interface UserErrorListParams {
   end_date?: string
   timezone?: string
   model?: string
+  request_id?: string
+  source?: 'all' | 'model' | 'ai_app' | string | null
   status_code?: number
   category?: string
   api_key_id?: number
@@ -2233,6 +2270,9 @@ export interface UsageQueryParams {
   user_id?: number
   account_id?: number
   group_id?: number
+  request_id?: string
+  source?: 'all' | 'model' | 'ai_app' | string | null
+  cursor?: string
   model?: string
   request_type?: UsageRequestType
   stream?: boolean

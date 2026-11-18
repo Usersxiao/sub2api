@@ -148,6 +148,12 @@ func (s *UsageService) invalidateUsageCaches(ctx context.Context, userID int64, 
 	s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
 }
 
+// AIAppUsageLogReader is an optional capability implemented by usageLogRepository
+// to resolve AI app consumption records by task UUID without writing into usage_logs (§3.12).
+type AIAppUsageLogReader interface {
+	GetAIAppUsageByTaskID(ctx context.Context, taskID string) (*UsageLog, error)
+}
+
 // GetByID 根据ID获取使用日志
 func (s *UsageService) GetByID(ctx context.Context, id int64) (*UsageLog, error) {
 	log, err := s.usageRepo.GetByID(ctx, id)
@@ -155,6 +161,15 @@ func (s *UsageService) GetByID(ctx context.Context, id int64) (*UsageLog, error)
 		return nil, fmt.Errorf("get usage log: %w", err)
 	}
 	return log, nil
+}
+
+// GetAIAppByTaskID 根据 AI 应用任务 ID（支持带或不带 rh_ 前缀）获取合并消费记录详情（§3.12）
+func (s *UsageService) GetAIAppByTaskID(ctx context.Context, taskID string) (*UsageLog, error) {
+	reader, ok := s.usageRepo.(AIAppUsageLogReader)
+	if !ok {
+		return nil, ErrUsageLogNotFound
+	}
+	return reader.GetAIAppUsageByTaskID(ctx, taskID)
 }
 
 // ListByUser 获取用户的使用日志列表

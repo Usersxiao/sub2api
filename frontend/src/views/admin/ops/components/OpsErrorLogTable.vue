@@ -41,16 +41,31 @@
         </template>
 
         <template #cell-platform="{ row }">
-          <span class="text-sm text-gray-900 dark:text-white">{{ row.platform || '-' }}</span>
+          <span
+            v-if="row.platform === 'runninghub'"
+            class="inline-flex items-center rounded bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+          >{{ t('usage.aiAppBadge') }}</span>
+          <span v-else class="text-sm text-gray-900 dark:text-white">{{ row.platform || '-' }}</span>
         </template>
 
         <template #cell-model="{ row }">
-          <div v-if="hasModelMapping(row)" class="space-y-0.5 text-xs">
-            <div class="break-all font-medium text-gray-900 dark:text-white">{{ row.requested_model }}</div>
-            <div class="break-all text-gray-500 dark:text-gray-400"><span class="mr-0.5">↳</span>{{ row.upstream_model }}</div>
+          <div class="space-y-0.5">
+            <div v-if="hasModelMapping(row)" class="space-y-0.5 text-xs">
+              <div class="break-all font-medium text-gray-900 dark:text-white">{{ row.requested_model }}</div>
+              <div class="break-all text-gray-500 dark:text-gray-400"><span class="mr-0.5">↳</span>{{ row.upstream_model }}</div>
+            </div>
+            <div v-else class="flex flex-wrap items-center gap-1.5">
+              <span
+                v-if="row.platform === 'runninghub'"
+                class="inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+              >{{ t('usage.aiAppBadge') }}</span>
+              <span v-if="displayModel(row)" class="text-sm font-medium text-gray-900 dark:text-white">{{ displayModel(row) }}</span>
+              <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+            </div>
+            <div v-if="row.platform === 'runninghub' && row.request_id" class="font-mono text-[11px] text-gray-400 truncate max-w-[180px]" :title="row.request_id">
+              #{{ row.request_id }}
+            </div>
           </div>
-          <span v-else-if="displayModel(row)" class="text-sm font-medium text-gray-900 dark:text-white">{{ displayModel(row) }}</span>
-          <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
         </template>
 
         <template #cell-group="{ row }">

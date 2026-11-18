@@ -215,6 +215,14 @@ func ProvideHandlers(
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 ) *Handlers {
+	if runningHubHandler != nil {
+		if paymentHandler != nil {
+			runningHubHandler.SetPaymentDeps(paymentHandler.paymentService, paymentHandler.configService)
+		}
+		if clientConfigurationHandler != nil {
+			clientConfigurationHandler.SetRunningHubService(runningHubHandler.Service())
+		}
+	}
 	return &Handlers{
 		ClientConfiguration: clientConfigurationHandler,
 		ClientInvocation:    clientInvocationHandler,

@@ -85,6 +85,7 @@ type CreateOrderRequest struct {
 	OrderType       string
 	PlanID          int64
 	Locale          string
+	rhPackage       *RunningHubPointPackage
 }
 
 type CreateOrderResponse struct {
@@ -123,27 +124,29 @@ type OrderListParams struct {
 }
 
 type RefundPlan struct {
-	OrderID         int64
-	Order           *dbent.PaymentOrder
-	RefundAmount    float64
-	GatewayAmount   float64
-	Reason          string
-	Force           bool
-	DeductBalance   bool
-	DeductionType   string
-	BalanceToDeduct float64
-	SubDaysToDeduct int
-	SubscriptionID  int64
+	OrderID          int64
+	Order            *dbent.PaymentOrder
+	RefundAmount     float64
+	GatewayAmount    float64
+	Reason           string
+	Force            bool
+	DeductBalance    bool
+	DeductionType    string
+	BalanceToDeduct  float64
+	SubDaysToDeduct  int
+	SubscriptionID   int64
+	RHPointsToDeduct float64
 	// deductionHeld 表示扣减已在进入 REFUND_PENDING 前执行并保留，终态收敛时不再重复扣减。
 	deductionHeld bool
 }
 
 type RefundResult struct {
-	Success         bool    `json:"success"`
-	Warning         string  `json:"warning,omitempty"`
-	RequireForce    bool    `json:"require_force,omitempty"`
-	BalanceDeducted float64 `json:"balance_deducted,omitempty"`
-	SubDaysDeducted int     `json:"subscription_days_deducted,omitempty"`
+	Success          bool    `json:"success"`
+	Warning          string  `json:"warning,omitempty"`
+	RequireForce     bool    `json:"require_force,omitempty"`
+	BalanceDeducted  float64 `json:"balance_deducted,omitempty"`
+	SubDaysDeducted  int     `json:"subscription_days_deducted,omitempty"`
+	RHPointsDeducted float64 `json:"rh_points_deducted,omitempty"`
 }
 
 type DashboardStats struct {

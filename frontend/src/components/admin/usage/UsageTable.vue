@@ -49,28 +49,58 @@
         </template>
 
         <template #cell-account="{ row }">
-          <span class="text-sm text-gray-900 dark:text-white">{{ row.account?.name || '-' }}</span>
+          <span v-if="isAiAppUsage(row) && (row.pool_account_name || row.pool_account_id)" class="text-sm text-gray-900 dark:text-white">
+            {{ row.pool_account_name || `#${row.pool_account_id}` }}
+          </span>
+          <span v-else class="text-sm text-gray-900 dark:text-white">{{ row.account?.name || '-' }}</span>
         </template>
 
         <template #cell-model="{ row }">
-          <div class="space-y-0.5 text-xs">
-            <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5">
-              <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
-                   class="break-all"
-                   :class="i === 0 ? 'font-medium text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
-                   :style="i > 0 ? `padding-left: ${i * 0.75}rem` : ''">
-                <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
-              </div>
+          <div class="space-y-1 text-xs">
+            <div v-if="isAiAppUsage(row)" class="flex flex-wrap items-center gap-1.5">
+              <span
+                data-testid="ai-app-badge"
+                class="inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300"
+              >
+                {{ t('usage.aiAppBadge') }}
+              </span>
+              <span class="break-all font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+              <span
+                v-if="row.status === 'failed' || row.status === 'cancelled'"
+                class="inline-flex items-center rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:bg-rose-900/30 dark:text-rose-300"
+              >
+                {{ row.status === 'cancelled' ? '已取消' : '失败' }}
+              </span>
             </div>
-            <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5">
-              <div class="break-all font-medium text-gray-900 dark:text-white">
-                {{ row.model }}
-              </div>
-              <div class="break-all text-gray-500 dark:text-gray-400">
-                <span class="mr-0.5">↳</span>{{ row.upstream_model }}
-              </div>
+            <div v-if="isAiAppUsage(row) && row.request_id" class="flex items-center gap-1 text-[11px] text-gray-400">
+              <button
+                type="button"
+                class="max-w-[180px] truncate font-mono hover:text-primary-600 hover:underline dark:hover:text-primary-400"
+                :title="`按任务 ID 定位: ${row.request_id}`"
+                @click.stop="$emit('requestIdClick', row.request_id)"
+              >
+                #{{ row.request_id }}
+              </button>
             </div>
-            <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+            <template v-else-if="!isAiAppUsage(row)">
+              <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5">
+                <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
+                     class="break-all"
+                     :class="i === 0 ? 'font-medium text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
+                     :style="i > 0 ? `padding-left: ${i * 0.75}rem` : ''">
+                  <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
+                </div>
+              </div>
+              <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5">
+                <div class="break-all font-medium text-gray-900 dark:text-white">
+                  {{ row.model }}
+                </div>
+                <div class="break-all text-gray-500 dark:text-gray-400">
+                  <span class="mr-0.5">↳</span>{{ row.upstream_model }}
+                </div>
+              </div>
+              <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
+            </template>
             <div
               v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
               class="break-all pl-3 text-[11px]"
@@ -146,8 +176,22 @@
         </template>
 
         <template #cell-tokens="{ row }">
+          <!-- AI 应用生成记录 -->
+          <div v-if="isAiAppUsage(row)" class="flex items-center gap-1.5 text-sm">
+            <template v-if="(row.video_count ?? 0) > 0">
+              <span class="font-medium text-gray-900 dark:text-white">{{ row.video_count }}{{ t('usage.videoUnit') }}</span>
+              <span v-if="row.video_resolution || row.video_duration_seconds" class="text-xs text-gray-400">
+                ({{ [row.video_resolution, row.video_duration_seconds ? `${row.video_duration_seconds}s` : ''].filter(Boolean).join(' · ') }})
+              </span>
+            </template>
+            <template v-else-if="(row.image_count ?? 0) > 0">
+              <span class="font-medium text-gray-900 dark:text-white">{{ row.image_count }}{{ t('usage.imageUnit') }}</span>
+              <span v-if="row.image_size" class="text-xs text-gray-400">({{ row.image_size }})</span>
+            </template>
+            <span v-else class="text-xs text-gray-400">-</span>
+          </div>
           <!-- 图片生成请求（仅按次计费时显示图片格式） -->
-          <div v-if="isImageUsage(row)" class="flex items-center gap-1.5">
+          <div v-else-if="isImageUsage(row)" class="flex items-center gap-1.5">
             <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
             </svg>
@@ -206,7 +250,26 @@
         </template>
 
         <template #cell-cost="{ row }">
-          <div class="text-sm">
+          <div v-if="isAiAppUsage(row)" class="text-sm" data-testid="ai-app-cost-cell">
+            <div class="flex items-center gap-1.5">
+              <span class="font-medium text-emerald-600 dark:text-emerald-400">
+                {{ formatPoints(row.points_charged ?? 0) }} {{ t('usage.pointsUnit') }}
+              </span>
+              <span
+                v-if="(row.points_charged ?? 0) === 0 && (row.status === 'failed' || row.status === 'cancelled')"
+                class="text-xs text-gray-400"
+              >
+                ({{ t('usage.pointsRefundedHint') }})
+              </span>
+            </div>
+            <div
+              v-if="showAccountBilling && row.upstream_points != null"
+              class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400"
+            >
+              {{ t('usage.upstreamPointsLabel') }} {{ formatPoints(row.upstream_points) }}
+            </div>
+          </div>
+          <div v-else class="text-sm">
             <div class="flex items-center gap-1.5">
               <span class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
               <span
@@ -260,9 +323,14 @@
 
         <template #cell-request_id="{ row }">
           <div v-if="row.request_id" class="flex max-w-[160px] items-center gap-1.5">
-            <span class="truncate font-mono text-xs text-gray-500 dark:text-gray-400" :title="row.request_id">
+            <button
+              type="button"
+              class="truncate font-mono text-xs text-gray-500 hover:text-primary-600 hover:underline dark:text-gray-400 dark:hover:text-primary-400"
+              :title="row.request_id"
+              @click="$emit('requestIdClick', row.request_id)"
+            >
               {{ row.request_id }}
-            </span>
+            </button>
             <button
               type="button"
               class="shrink-0 rounded p-0.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-gray-300"
@@ -554,6 +622,7 @@ import {
 } from '@/utils/latencyHealth'
 import {
   BILLING_MODE_TOKEN,
+  BILLING_MODE_RH_POINTS,
   getBillingModeLabel,
   getBillingModeBadgeClass,
   isImageUsage,
@@ -614,6 +683,7 @@ const props = withDefaults(defineProps<Props>(), {
 })
 const emit = defineEmits<{
   userClick: [userID: number, email?: string]
+  requestIdClick: [requestId: string]
   sort: [key: string, order: 'asc' | 'desc']
   ipGeoBatchFailed: []
 }>()
@@ -623,6 +693,18 @@ const copiedRequestId = ref<string | null>(null)
 const showAccountBilling = props.showAccountBilling
 const showUpstreamEndpoint = props.showUpstreamEndpoint
 const ipGeoBatchLoading = ref(false)
+
+const isAiAppUsage = (row: AdminUsageLog | null | undefined): boolean =>
+  Boolean(
+    row && (
+      row.source === 'ai_app'
+      || row.billing_mode === BILLING_MODE_RH_POINTS
+      || String(row.record_id || '').startsWith('rh_')
+    )
+  )
+
+const formatPoints = (val: number): string =>
+  Number.isInteger(val) ? val.toLocaleString() : val.toLocaleString(undefined, { maximumFractionDigits: 2 })
 
 const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 'ip_address'))
 

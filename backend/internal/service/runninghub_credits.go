@@ -27,10 +27,15 @@ const (
 	RHLedgerOpAdjust         = "adjust"
 )
 
-// RHCreditsGranter is a thin interface allowing PaymentService to award
-// rh_credits on order fulfillment without importing RunningHubService directly.
+// RHCreditsGranter allows PaymentService to fulfill and refund rh_points orders
+// without circular dependencies (§3.11, D-7, D-9).
 type RHCreditsGranter interface {
 	GrantRH(ctx context.Context, userID int64, amount float64) (float64, error)
+	GrantRHLot(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, validityDays int, note string) (float64, int64, error)
+	GetPointPackage(ctx context.Context, id int64) (RunningHubPointPackage, error)
+	InspectPurchaseLotRefund(ctx context.Context, userID int64, orderID string) (origPts float64, refundablePts float64, expired bool, err error)
+	RefundPurchaseLot(ctx context.Context, userID int64, orderID string, pointsToDeduct float64, requestID string, note string) (deductedPts float64, origPts float64, err error)
+	RestorePurchaseLotPoints(ctx context.Context, userID int64, orderID string, points float64, requestID string, note string) error
 	GetSettings(ctx context.Context) (RunningHubSettings, error)
 }
 
@@ -636,6 +641,84 @@ func (s *RunningHubService) RefundPurchaseLot(ctx context.Context, userID int64,
 		return 0, origPts, err
 	}
 	return deduct, origPts, nil
+}
+
+// InspectPurchaseLotRefund inspects how many unused & unexpired points remain in a purchase lot (§3.11).
+func (s *RunningHubService) InspectPurchaseLotRefund(ctx context.Context, userID int64, orderID string) (origPts float64, refundablePts float64, expired bool, err error) {
+	if s.db == nil {
+		return 0, 0, false, ErrRunningHubNoDB
+	}
+	orderID = strings.TrimSpace(orderID)
+	if orderID == "" {
+		return 0, 0, false, ErrRunningHubNotFound
+	}
+	var expAt time.Time
+	err = s.db.QueryRowContext(ctx,
+		`SELECT points, remaining, expires_at
+		 FROM runninghub_credit_lots
+		 WHERE user_id = $1 AND source = 'purchase' AND order_id = $2`,
+		userID, orderID).Scan(&origPts, &refundablePts, &expAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, ErrRunningHubNotFound
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if !expAt.After(s.nowUTC()) {
+		return origPts, 0, true, nil
+	}
+	return rhRound6(origPts), rhRound6(refundablePts), false, nil
+}
+
+// RestorePurchaseLotPoints restores previously deducted points to a purchase lot if a gateway refund fails.
+func (s *RunningHubService) RestorePurchaseLotPoints(ctx context.Context, userID int64, orderID string, points float64, requestID string, note string) error {
+	points = rhRound6(points)
+	if points <= 0 {
+		return nil
+	}
+	if s.db == nil {
+		return ErrRunningHubNoDB
+	}
+	orderID = strings.TrimSpace(orderID)
+	if strings.TrimSpace(requestID) == "" {
+		requestID = "restore_purchase_refund:" + orderID
+	}
+	now := s.nowUTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	curBal, _, err := ensureUserCreditsLockedTx(ctx, tx, userID)
+	if err != nil {
+		return err
+	}
+	var existing float64
+	if err := tx.QueryRowContext(ctx, `SELECT balance_after FROM runninghub_credit_ledger WHERE request_id = $1`, requestID).Scan(&existing); err == nil {
+		return nil
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE runninghub_credit_lots
+		 SET remaining = LEAST(points, remaining + $3)
+		 WHERE user_id = $1 AND source = 'purchase' AND order_id = $2`,
+		userID, orderID, points)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrRunningHubNotFound
+	}
+	newBal := rhRound6(curBal + points)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE runninghub_user_credits SET rh_credits = $2, updated_at = NOW() WHERE user_id = $1`,
+		userID, newBal); err != nil {
+		return err
+	}
+	if err := insertLedgerTx(ctx, tx, userID, "", RHLedgerOpAdjust, points, newBal, requestID, note, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func deductFromUnexpiredLotsTx(ctx context.Context, tx *sql.Tx, userID int64, need float64, now time.Time) (float64, error) {

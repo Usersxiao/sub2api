@@ -78,6 +78,34 @@
           </div>
         </div>
 
+        <!-- Source Filter (usage & errors) -->
+        <div v-if="mode !== 'ranking'" class="w-full sm:w-auto sm:min-w-[160px]">
+          <label class="input-label">{{ t('admin.usage.sourceFilter') }}</label>
+          <Select v-model="filters.source" :options="sourceOptions" @change="emitChange" />
+        </div>
+
+        <!-- Task / Request ID Filter -->
+        <div v-if="mode !== 'ranking'" class="relative w-full sm:w-auto sm:min-w-[200px]">
+          <label class="input-label">{{ t('admin.usage.taskOrRequestId') }}</label>
+          <input
+            v-model.trim="filters.request_id"
+            type="text"
+            class="input pr-8 font-mono text-xs"
+            :placeholder="t('admin.usage.taskOrRequestIdPlaceholder')"
+            @keydown.enter.prevent="emitChange"
+            @change="emitChange"
+          />
+          <button
+            v-if="filters.request_id"
+            type="button"
+            class="absolute right-2 top-9 text-gray-400"
+            aria-label="Clear request ID"
+            @click="filters.request_id = ''; emitChange()"
+          >
+            ✕
+          </button>
+        </div>
+
         <!-- Model Filter -->
         <div class="w-full sm:w-auto sm:min-w-[220px]">
           <label class="input-label">{{ t('usage.model') }}</label>
@@ -315,12 +343,19 @@ const statusCodeOptions = computed<SelectOption[]>(() => [
   ...COMMON_ERROR_STATUS_CODES.map((c) => ({ value: c, label: String(c) })),
 ])
 
+const sourceOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('admin.usage.sourceAll') },
+  { value: 'model', label: t('admin.usage.sourceModel') },
+  { value: 'ai_app', label: t('admin.usage.sourceAiApp') }
+])
+
 const billingModeOptions = ref<SelectOption[]>([
   { value: null, label: t('admin.usage.allBillingModes') },
   { value: 'token', label: t('admin.usage.billingModeToken') },
   { value: 'per_request', label: t('admin.usage.billingModePerRequest') },
   { value: 'image', label: t('admin.usage.billingModeImage') },
-  { value: 'video', label: t('admin.usage.billingModeVideo') }
+  { value: 'video', label: t('admin.usage.billingModeVideo') },
+  { value: 'rh_points', label: t('admin.usage.billingModeRhPoints') }
 ])
 
 const upstreamModelMismatchOptions = ref<SelectOption[]>([

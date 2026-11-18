@@ -104,8 +104,53 @@ type RunningHubWorkflow struct {
 	Enabled           bool                     `json:"enabled"`
 	SortOrder         int                      `json:"sort_order"`
 	Category          string                   `json:"category"`
+	GroupIDs          []int64                  `json:"group_ids"`
 
 	accessPasswordEnc []byte
+}
+
+// RunningHubUserApp is the sanitized user-facing AI App DTO (§3.7, §4.1).
+// Internal node_info_list, fixed_nodes, and upstream_hash are never sent to clients.
+type RunningHubUserApp struct {
+	ID                string           `json:"id"` // webapp_id
+	CatalogID         int64            `json:"catalog_id"`
+	Name              string           `json:"name"`
+	Description       string           `json:"description"`
+	CoverURL          string           `json:"cover_url"`
+	Category          string           `json:"category"`
+	FormSchema        RHFormSchema     `json:"form_schema"`
+	Limits            RHWorkflowLimits `json:"limits"`
+	Stats             RHWorkflowStats  `json:"stats"`
+	ExampleMedia      RHExampleMedia   `json:"example_media"`
+	EstimatedPoints   float64          `json:"estimated_points"`
+	HoldFactor        float64          `json:"hold_factor"`
+	AvgRunningSeconds int              `json:"avg_running_seconds"`
+}
+
+func toRunningHubUserApp(w RunningHubWorkflow) RunningHubUserApp {
+	est := w.EstimatedRH
+	if w.Stats.PointsP50 > 0 {
+		est = w.Stats.PointsP50
+	}
+	avg := w.AvgRunningSeconds
+	if w.Stats.CostTimeP50 > 0 {
+		avg = int(w.Stats.CostTimeP50 + 0.5)
+	}
+	return RunningHubUserApp{
+		ID:                w.WebappID,
+		CatalogID:         w.ID,
+		Name:              w.Name,
+		Description:       w.Description,
+		CoverURL:          w.CoverURL,
+		Category:          w.Category,
+		FormSchema:        w.FormSchema,
+		Limits:            w.Limits,
+		Stats:             w.Stats,
+		ExampleMedia:      w.ExampleMedia,
+		EstimatedPoints:   est,
+		HoldFactor:        w.HoldFactor,
+		AvgRunningSeconds: avg,
+	}
 }
 
 type RunningHubWorkflowCreate struct {
@@ -117,6 +162,7 @@ type RunningHubWorkflowCreate struct {
 	HoldFactor     float64 `json:"hold_factor"`
 	Category       string  `json:"category"`
 	AccessPassword string  `json:"access_password,omitempty"`
+	GroupIDs       []int64 `json:"group_ids,omitempty"`
 }
 
 type RunningHubWorkflowUpdate struct {
@@ -137,6 +183,7 @@ type RunningHubWorkflowUpdate struct {
 	ExampleMedia   *RHExampleMedia           `json:"example_media"`
 	Category       *string                   `json:"category"`
 	AccessPassword *string                   `json:"access_password,omitempty"`
+	GroupIDs       *[]int64                  `json:"group_ids,omitempty"`
 }
 
 // RunningHubNodeOverride is a value for one node field.
@@ -199,8 +246,72 @@ func scanRHWorkflow(row interface{ Scan(...any) error }) (RunningHubWorkflow, er
 	if w.HoldFactor <= 0 {
 		w.HoldFactor = 1.2
 	}
+	if w.GroupIDs == nil {
+		w.GroupIDs = []int64{}
+	}
 	w.HasAccessPassword = len(w.accessPasswordEnc) > 0
 	return w, nil
+}
+
+func (s *RunningHubService) hydrateWorkflowGroupIDs(ctx context.Context, list []RunningHubWorkflow) {
+	if s == nil || s.db == nil || len(list) == 0 {
+		return
+	}
+	byID := make(map[int64]int, len(list))
+	for i := range list {
+		list[i].GroupIDs = []int64{}
+		byID[list[i].ID] = i
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT app_id, group_id FROM runninghub_app_grants ORDER BY app_id, group_id`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var appID, gid int64
+		if rows.Scan(&appID, &gid) == nil {
+			if idx, ok := byID[appID]; ok {
+				list[idx].GroupIDs = append(list[idx].GroupIDs, gid)
+			}
+		}
+	}
+}
+
+func (s *RunningHubService) saveWorkflowGroupIDs(ctx context.Context, appID int64, groupIDs []int64) error {
+	if s.db == nil {
+		return ErrRunningHubNoDB
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM runninghub_app_grants WHERE app_id = $1`, appID); err != nil {
+		return err
+	}
+	seen := map[int64]bool{}
+	for _, gid := range groupIDs {
+		if gid <= 0 || seen[gid] {
+			continue
+		}
+		seen[gid] = true
+		if _, err := s.db.ExecContext(ctx,
+			`INSERT INTO runninghub_app_grants(app_id, group_id) VALUES($1, $2) ON CONFLICT DO NOTHING`,
+			appID, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *RunningHubService) userAuthorizedForWorkflow(ctx context.Context, userID int64, w RunningHubWorkflow) bool {
+	if len(w.GroupIDs) == 0 {
+		return true
+	}
+	uGroups := s.userGroupIDs(ctx, userID)
+	for _, g := range w.GroupIDs {
+		for _, ug := range uGroups {
+			if g == ug {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *RunningHubService) decryptWorkflowPassword(w RunningHubWorkflow) (string, error) {
@@ -234,7 +345,56 @@ func (s *RunningHubService) ListWorkflows(ctx context.Context, onlyEnabled bool)
 		}
 		out = append(out, w)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.hydrateWorkflowGroupIDs(ctx, out)
+	return out, nil
+}
+
+func (s *RunningHubService) ListUserApps(ctx context.Context, userID int64) ([]RunningHubUserApp, error) {
+	wfs, err := s.ListWorkflows(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RunningHubUserApp, 0, len(wfs))
+	for _, w := range wfs {
+		if s.userAuthorizedForWorkflow(ctx, userID, w) {
+			out = append(out, toRunningHubUserApp(w))
+		}
+	}
+	return out, nil
+}
+
+func (s *RunningHubService) GetUserApp(ctx context.Context, userID int64, webappID string) (RunningHubUserApp, error) {
+	w, err := s.getEnabledWorkflowByWebappID(ctx, webappID)
+	if err != nil {
+		return RunningHubUserApp{}, err
+	}
+	if !s.userAuthorizedForWorkflow(ctx, userID, w) {
+		return RunningHubUserApp{}, ErrRunningHubAppUnavailable
+	}
+	return toRunningHubUserApp(w), nil
+}
+
+func (s *RunningHubService) getEnabledWorkflowByWebappID(ctx context.Context, webappID string) (RunningHubWorkflow, error) {
+	if s.db == nil {
+		return RunningHubWorkflow{}, ErrRunningHubNoDB
+	}
+	w, err := scanRHWorkflow(s.db.QueryRowContext(ctx,
+		`SELECT `+rhWorkflowCols+` FROM runninghub_workflows WHERE webapp_id = $1`, strings.TrimSpace(webappID)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return w, ErrRunningHubNotFound
+	}
+	if err != nil {
+		return w, err
+	}
+	if !w.Enabled || w.Status != RHWorkflowStatusEnabled {
+		return w, ErrRunningHubAppUnavailable
+	}
+	list := []RunningHubWorkflow{w}
+	s.hydrateWorkflowGroupIDs(ctx, list)
+	return list[0], nil
 }
 
 func (s *RunningHubService) GetWorkflow(ctx context.Context, id int64) (RunningHubWorkflow, error) {
@@ -246,7 +406,12 @@ func (s *RunningHubService) GetWorkflow(ctx context.Context, id int64) (RunningH
 	if errors.Is(err, sql.ErrNoRows) {
 		return w, ErrRunningHubNotFound
 	}
-	return w, err
+	if err != nil {
+		return w, err
+	}
+	list := []RunningHubWorkflow{w}
+	s.hydrateWorkflowGroupIDs(ctx, list)
+	return list[0], nil
 }
 
 // rhPointsPerSecond is RunningHub's published per-second point rate for consumer
@@ -451,44 +616,54 @@ func (s *RunningHubService) CreateWorkflow(ctx context.Context, in RunningHubWor
 		d   rhAppDetail
 		err error
 	}
-	type nodesResult struct {
-		n   []rhNode
+	type demoResult struct {
+		d   rhAppDemo
 		err error
 	}
 	detailCh := make(chan detailResult, 1)
-	nodesCh := make(chan nodesResult, 1)
+	demoCh := make(chan demoResult, 1)
 	go func() {
 		d, err := s.fetchAppDetail(ctx, a.APIKey, in.WebappID)
 		detailCh <- detailResult{d, err}
 	}()
 	go func() {
-		n, err := s.fetchAppNodes(ctx, a.APIKey, in.WebappID)
-		nodesCh <- nodesResult{n, err}
+		d, err := s.fetchAppDemo(ctx, a.APIKey, in.WebappID)
+		demoCh <- demoResult{d, err}
 	}()
 	dr := <-detailCh
-	nr := <-nodesCh
-	if nr.err != nil {
-		return RunningHubWorkflow{}, fmt.Errorf("fetch webapp nodes: %w", nr.err)
+	dmr := <-demoCh
+	if dmr.err != nil {
+		return RunningHubWorkflow{}, fmt.Errorf("fetch webapp nodes: %w", dmr.err)
 	}
-	detail, nodes := dr.d, nr.n
+	detail, demo, nodes := dr.d, dmr.d, dmr.d.NodeInfoList
 	if dr.err != nil {
 		detail = rhAppDetail{}
 	}
 
 	if strings.TrimSpace(in.Name) == "" {
-		if detail.Name != "" {
-			in.Name = detail.Name
-		} else {
+		switch {
+		case strings.TrimSpace(detail.Name) != "":
+			in.Name = strings.TrimSpace(detail.Name)
+		case strings.TrimSpace(demo.WebappName) != "":
+			in.Name = strings.TrimSpace(demo.WebappName)
+		default:
 			in.Name = in.WebappID
 		}
 	}
 	if in.Description == "" {
-		in.Description = detail.Description
+		if detail.Description != "" {
+			in.Description = detail.Description
+		} else {
+			in.Description = demo.Description
+		}
 	}
 	if strings.TrimSpace(in.InstanceType) == "" {
-		if strings.TrimSpace(detail.InstanceType) != "" {
+		switch {
+		case strings.TrimSpace(detail.InstanceType) != "":
 			in.InstanceType = strings.TrimSpace(detail.InstanceType)
-		} else {
+		case demo.instanceTypeFromCurl() != "":
+			in.InstanceType = demo.instanceTypeFromCurl()
+		default:
 			in.InstanceType = rhDefaultInstance
 		}
 	}
@@ -524,7 +699,7 @@ func (s *RunningHubService) CreateWorkflow(ctx context.Context, in RunningHubWor
 
 	exMedia := RHExampleMedia{CoverURL: coverURL}
 
-	return scanRHWorkflow(s.db.QueryRowContext(ctx,
+	created, err := scanRHWorkflow(s.db.QueryRowContext(ctx,
 		`INSERT INTO runninghub_workflows
 		    (webapp_id, name, description, cover_url, instance_type, estimated_rh, hold_factor, avg_running_seconds,
 		     node_info_list, form_schema, fixed_nodes, upstream_hash, status, access_password_enc, example_media, category)
@@ -534,6 +709,16 @@ func (s *RunningHubService) CreateWorkflow(ctx context.Context, in RunningHubWor
 		in.EstimatedRH, holdFactor, avgSec,
 		string(mustRHJSON(nodes)), string(mustRHJSON(formSchema)), string(mustRHJSON(fixedNodes)),
 		upstreamHash, accessPwdEnc, string(mustRHJSON(exMedia)), strings.TrimSpace(in.Category)))
+	if err != nil {
+		return created, err
+	}
+	if len(in.GroupIDs) > 0 {
+		if err := s.saveWorkflowGroupIDs(ctx, created.ID, in.GroupIDs); err != nil {
+			return created, err
+		}
+		created.GroupIDs = in.GroupIDs
+	}
+	return created, nil
 }
 
 // RefreshWorkflowNodes re-pulls the node list from RunningHub, checks drift against
@@ -600,7 +785,12 @@ func (s *RunningHubService) RefreshWorkflowNodes(ctx context.Context, id int64) 
 	if errors.Is(err, sql.ErrNoRows) {
 		return w, ErrRunningHubNotFound
 	}
-	return w, err
+	if err != nil {
+		return w, err
+	}
+	list := []RunningHubWorkflow{w}
+	s.hydrateWorkflowGroupIDs(ctx, list)
+	return list[0], nil
 }
 
 func (s *RunningHubService) UpdateWorkflow(ctx context.Context, id int64, u RunningHubWorkflowUpdate) (RunningHubWorkflow, error) {
@@ -718,7 +908,40 @@ func (s *RunningHubService) UpdateWorkflow(ctx context.Context, id int64, u Runn
 	if errors.Is(err, sql.ErrNoRows) {
 		return w, ErrRunningHubNotFound
 	}
-	return w, err
+	if err != nil {
+		return w, err
+	}
+	if u.GroupIDs != nil {
+		if err := s.saveWorkflowGroupIDs(ctx, id, *u.GroupIDs); err != nil {
+			return w, err
+		}
+	}
+	list := []RunningHubWorkflow{w}
+	s.hydrateWorkflowGroupIDs(ctx, list)
+	return list[0], nil
+}
+
+// CheckAllWorkflowsDrift inspects all enabled workflows against upstream RunningHub
+// and flips incompatible ones to status='broken' (§3.2).
+func (s *RunningHubService) CheckAllWorkflowsDrift(ctx context.Context) (int, error) {
+	wfs, err := s.ListWorkflows(ctx, true)
+	if err != nil {
+		return 0, err
+	}
+	brokenCount := 0
+	for _, wf := range wfs {
+		refreshed, rerr := s.RefreshWorkflowNodes(ctx, wf.ID)
+		if rerr != nil {
+			if wf.Enabled {
+				brokenCount++
+			}
+			continue
+		}
+		if refreshed.Status == RHWorkflowStatusBroken {
+			brokenCount++
+		}
+	}
+	return brokenCount, nil
 }
 
 func (s *RunningHubService) DeleteWorkflow(ctx context.Context, id int64) error {

@@ -653,6 +653,21 @@ type UsageLog struct {
 	ImageSizeBreakdown map[string]int `json:"image_size_breakdown"`
 	MediaType          *string        `json:"media_type"`
 
+	// 视频生成字段
+	VideoCount           int     `json:"video_count,omitempty"`
+	VideoResolution      *string `json:"video_resolution,omitempty"`
+	VideoDurationSeconds *int    `json:"video_duration_seconds,omitempty"`
+
+	// AI 应用生成记录字段（§3.12：不填美元费用字段，积分使用 points_charged）
+	Source        string                                `json:"source,omitempty"`
+	RecordID      string                                `json:"record_id,omitempty"`
+	AppID         string                                `json:"app_id,omitempty"`
+	PointsCharged *float64                              `json:"points_charged,omitempty"`
+	TaskStatus    string                                `json:"status,omitempty"`
+	InputsSummary map[string]any                        `json:"inputs_summary,omitempty"`
+	TaskOutputs   []service.RunningHubOutputFile        `json:"outputs,omitempty"`
+	TaskLedger    []service.RunningHubCreditLedgerEntry `json:"credit_ledger,omitempty"`
+
 	// User-Agent
 	UserAgent *string `json:"user_agent"`
 	// IPAddress is visible to the owner of the usage record.
@@ -709,6 +724,11 @@ type AdminUsageLog struct {
 
 	// Account 最小账号信息（避免泄露敏感字段）
 	Account *AccountSummary `json:"account,omitempty"`
+
+	// AI 应用管理员专属字段：上游积分与号池账号（§3.12）
+	UpstreamPoints  *float64 `json:"upstream_points,omitempty"`
+	PoolAccountID   *int64   `json:"pool_account_id,omitempty"`
+	PoolAccountName *string  `json:"pool_account_name,omitempty"`
 }
 
 type UsageCleanupFilters struct {

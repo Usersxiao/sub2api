@@ -64,12 +64,23 @@
       </div>
       <div class="min-w-0 flex-1">
         <p class="text-xs font-medium text-gray-500">{{ t('usage.totalCost') }}</p>
-        <p class="text-xl font-bold text-green-600">
-          ${{ (stats?.total_actual_cost || 0).toFixed(4) }}
+        <p class="flex flex-wrap items-baseline gap-1.5 text-xl font-bold text-green-600">
+          <span>${{ (stats?.total_actual_cost || 0).toFixed(4) }}</span>
+          <span
+            v-if="showPointsSummary"
+            data-testid="stats-points-charged"
+            class="text-base font-semibold text-emerald-600 dark:text-emerald-400"
+          >
+            + {{ formatPoints(totalPointsCharged) }} {{ t('usage.pointsUnit') }}
+          </span>
         </p>
         <p class="text-xs text-gray-400">
           <template v-if="showAccountCost && totalAccountCost != null">
             <span class="text-orange-500">{{ t('usage.accountCost') }} ${{ totalAccountCost.toFixed(4) }}</span>
+            <span> · </span>
+          </template>
+          <template v-if="showAccountCost && totalUpstreamPoints != null && totalUpstreamPoints > 0">
+            <span class="text-emerald-600 dark:text-emerald-400">{{ t('usage.upstreamPointsLabel') }} {{ formatPoints(totalUpstreamPoints) }}</span>
             <span> · </span>
           </template>
           <span>
@@ -110,6 +121,15 @@ const totalAccountCost = computed(() => {
   const stats = props.stats as (AdminUsageStatsResponse & { total_account_cost?: number }) | null
   return stats?.total_account_cost ?? null
 })
+const totalPointsCharged = computed(() => Number(props.stats?.total_points_charged ?? 0))
+const aiAppRequests = computed(() => Number(props.stats?.ai_app_requests ?? 0))
+const showPointsSummary = computed(() => totalPointsCharged.value > 0 || aiAppRequests.value > 0)
+const totalUpstreamPoints = computed(() => {
+  const stats = props.stats as (AdminUsageStatsResponse & { total_upstream_points?: number }) | null
+  return stats?.total_upstream_points ?? null
+})
+const formatPoints = (val: number) =>
+  Number.isInteger(val) ? val.toLocaleString() : val.toLocaleString(undefined, { maximumFractionDigits: 2 })
 const showAccountCost = computed(() => props.showAccountCost)
 const strikeStandardCost = computed(() => props.strikeStandardCost)
 

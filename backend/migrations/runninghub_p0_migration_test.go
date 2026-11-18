@@ -22,3 +22,22 @@ func TestRunningHubP0MigrationIsAdditiveAndDefinesLotsAndLedger(t *testing.T) {
 	require.NotContains(t, strings.ToUpper(sql), "DROP COLUMN")
 	require.NotContains(t, strings.ToUpper(sql), "DROP TABLE")
 }
+
+func TestRunningHubP1MigrationIsAdditiveAndDefinesPlatformTables(t *testing.T) {
+	content, err := FS.ReadFile("276_runninghub_p1_platform.sql")
+	require.NoError(t, err)
+
+	sql := strings.Join(strings.Fields(string(content)), " ")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS point_balance")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS member_expires_at")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS queue_state")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS webhook_secret_hash")
+	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS runninghub_app_grants")
+	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS runninghub_spend_daily")
+	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS runninghub_point_packages")
+	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS runninghub_account_renewals")
+	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS runninghub_account_reconciliations")
+	require.NotContains(t, strings.ToUpper(sql), "DROP COLUMN")
+	require.NotContains(t, strings.ToUpper(sql), "DROP TABLE")
+	require.NotContains(t, strings.ToUpper(sql), "DROP INDEX")
+}

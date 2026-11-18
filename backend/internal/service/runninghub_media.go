@@ -3,15 +3,23 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -24,12 +32,24 @@ const rhMediaPrefix = "media:"
 const rhMaxMediaBytes = 512 << 20
 
 type RunningHubMedia struct {
-	ID          string `json:"id"`
-	Ref         string `json:"ref"` // value to put into a node's fieldValue
-	FileName    string `json:"file_name"`
-	ContentType string `json:"content_type"`
-	FileType    string `json:"file_type"`
-	SizeBytes   int64  `json:"size_bytes"`
+	ID              string   `json:"id"`
+	Ref             string   `json:"ref"` // value to put into a node's fieldValue
+	FileName        string   `json:"file_name"`
+	ContentType     string   `json:"content_type"`
+	FileType        string   `json:"file_type"`
+	SizeBytes       int64    `json:"size_bytes"`
+	DurationSeconds *float64 `json:"duration_seconds,omitempty"`
+	Width           *int     `json:"width,omitempty"`
+	Height          *int     `json:"height,omitempty"`
+}
+
+// RunningHubMediaModerationHook allows plugging content moderation checks on staged uploads (§3.9).
+type RunningHubMediaModerationHook func(ctx context.Context, m RunningHubMedia, storagePath string) error
+
+type rhMediaProbeResult struct {
+	DurationSeconds *float64
+	Width           *int
+	Height          *int
 }
 
 func rhFileType(filename, contentType string) string {
@@ -38,12 +58,69 @@ func rhFileType(filename, contentType string) string {
 	switch {
 	case strings.HasPrefix(ct, "image/"), ext == ".jpg", ext == ".jpeg", ext == ".png", ext == ".webp", ext == ".gif":
 		return "image"
-	case strings.HasPrefix(ct, "audio/"), ext == ".mp3", ext == ".wav", ext == ".m4a", ext == ".flac", ext == ".ogg":
+	case strings.HasPrefix(ct, "audio/"), ext == ".mp3", ext == ".wav", ext == ".m4a", ext == ".flac", ext == ".ogg", ext == ".aac":
 		return "audio"
 	case strings.HasPrefix(ct, "video/"), ext == ".mp4", ext == ".mov", ext == ".webm", ext == ".mkv":
 		return "video"
 	}
 	return "input"
+}
+
+func probeLocalMediaFile(ctx context.Context, filePath, fileType string) rhMediaProbeResult {
+	var res rhMediaProbeResult
+	if fileType == "image" {
+		if f, err := os.Open(filePath); err == nil {
+			cfg, _, decErr := image.DecodeConfig(f)
+			_ = f.Close()
+			if decErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+				w, h := cfg.Width, cfg.Height
+				res.Width = &w
+				res.Height = &h
+				return res
+			}
+		}
+	}
+	ffprobeBin, err := exec.LookPath("ffprobe")
+	if err != nil {
+		return res
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(
+		probeCtx,
+		ffprobeBin,
+		"-v", "error",
+		"-show_entries", "format=duration:stream=width,height",
+		"-of", "json",
+		filePath,
+	).Output()
+	if err != nil {
+		return res
+	}
+	var parsed struct {
+		Streams []struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"streams"`
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if json.Unmarshal(out, &parsed) != nil {
+		return res
+	}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(parsed.Format.Duration), 64); err == nil && d > 0 {
+		res.DurationSeconds = &d
+	}
+	for _, st := range parsed.Streams {
+		if st.Width > 0 && st.Height > 0 {
+			w, h := st.Width, st.Height
+			res.Width = &w
+			res.Height = &h
+			break
+		}
+	}
+	return res
 }
 
 // StageMedia stores an upload on local disk. Public media (admin defaults for a
@@ -52,14 +129,18 @@ func (s *RunningHubService) StageMedia(ctx context.Context, userID int64, public
 	if s.db == nil {
 		return RunningHubMedia{}, ErrRunningHubNoDB
 	}
-	if err := os.MkdirAll(s.mediaDir, 0o750); err != nil {
-		return RunningHubMedia{}, err
-	}
-	id := uuid.New().String()
 	base := filepath.Base(filename)
 	if base == "." || base == string(filepath.Separator) || base == "" {
 		base = "file"
 	}
+	ft := rhFileType(base, contentType)
+	if !public && ft == "input" {
+		return RunningHubMedia{}, fmt.Errorf("%w: 不支持的媒体类型，仅允许图片、音频或视频文件", ErrRunningHubInvalidInput)
+	}
+	if err := os.MkdirAll(s.mediaDir, 0o750); err != nil {
+		return RunningHubMedia{}, err
+	}
+	id := uuid.New().String()
 	dst := filepath.Join(s.mediaDir, id+strings.ToLower(filepath.Ext(base)))
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
@@ -69,24 +150,82 @@ func (s *RunningHubService) StageMedia(ctx context.Context, userID int64, public
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%w: 上传文件不能为空", ErrRunningHubInvalidInput)
+	}
 	if err == nil && n > rhMaxMediaBytes {
-		err = fmt.Errorf("file exceeds %d MB", rhMaxMediaBytes>>20)
+		err = fmt.Errorf("%w: 文件超过最大限制 %d MB", ErrRunningHubInvalidInput, rhMaxMediaBytes>>20)
 	}
 	if err != nil {
 		_ = os.Remove(dst)
 		return RunningHubMedia{}, err
 	}
+
+	probe := probeLocalMediaFile(ctx, dst, ft)
 	m := RunningHubMedia{
-		ID: id, Ref: rhMediaPrefix + id, FileName: base,
-		ContentType: contentType, FileType: rhFileType(base, contentType), SizeBytes: n,
+		ID:              id,
+		Ref:             rhMediaPrefix + id,
+		FileName:        base,
+		ContentType:     contentType,
+		FileType:        ft,
+		SizeBytes:       n,
+		DurationSeconds: probe.DurationSeconds,
+		Width:           probe.Width,
+		Height:          probe.Height,
 	}
+	if s.moderationHook != nil {
+		if err := s.moderationHook(ctx, m, dst); err != nil {
+			_ = os.Remove(dst)
+			return RunningHubMedia{}, fmt.Errorf("%w: %v", ErrRunningHubInvalidInput, err)
+		}
+	}
+
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO runninghub_media(id,user_id,is_public,file_name,content_type,file_type,size_bytes,storage_path)
-		 VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-		m.ID, userID, public, m.FileName, m.ContentType, m.FileType, m.SizeBytes, dst)
+		`INSERT INTO runninghub_media(id,user_id,is_public,file_name,content_type,file_type,size_bytes,storage_path,duration_seconds,width,height,moderation_status)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'passed')`,
+		m.ID, userID, public, m.FileName, m.ContentType, m.FileType, m.SizeBytes, dst, m.DurationSeconds, m.Width, m.Height)
 	if err != nil {
 		_ = os.Remove(dst)
 		return RunningHubMedia{}, err
+	}
+	return m, nil
+}
+
+func (s *RunningHubService) getMediaMeta(ctx context.Context, userID int64, mediaID string) (RunningHubMedia, error) {
+	if _, err := uuid.Parse(mediaID); err != nil {
+		return RunningHubMedia{}, fmt.Errorf("%w: invalid media reference %q", ErrRunningHubInvalidInput, mediaID)
+	}
+	var m RunningHubMedia
+	var dur sql.NullFloat64
+	var w, h sql.NullInt64
+	var modStatus string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, file_name, content_type, file_type, size_bytes, duration_seconds, width, height, COALESCE(moderation_status, 'passed')
+		 FROM runninghub_media
+		 WHERE id=$1 AND (user_id=$2 OR is_public)`,
+		mediaID, userID,
+	).Scan(&m.ID, &m.FileName, &m.ContentType, &m.FileType, &m.SizeBytes, &dur, &w, &h, &modStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RunningHubMedia{}, fmt.Errorf("%w: media %s not found", ErrRunningHubInvalidInput, mediaID)
+	}
+	if err != nil {
+		return RunningHubMedia{}, err
+	}
+	if modStatus != "" && modStatus != "passed" {
+		return RunningHubMedia{}, fmt.Errorf("%w: 素材未通过内容安全审核", ErrRunningHubInvalidInput)
+	}
+	m.Ref = rhMediaPrefix + m.ID
+	if dur.Valid {
+		v := dur.Float64
+		m.DurationSeconds = &v
+	}
+	if w.Valid {
+		v := int(w.Int64)
+		m.Width = &v
+	}
+	if h.Valid {
+		v := int(h.Int64)
+		m.Height = &v
 	}
 	return m, nil
 }
@@ -117,7 +256,6 @@ func (s *RunningHubService) mediaOnAccount(ctx context.Context, userID int64, me
 		`SELECT upstream_file_name FROM runninghub_media_uploads WHERE media_id=$1 AND account_id=$2`,
 		mediaID, a.ID).Scan(&cached)
 	if err == nil {
-		// Still enforce ownership on cache hits.
 		if err := s.checkMediaAccess(ctx, userID, mediaID); err != nil {
 			return "", err
 		}
@@ -190,8 +328,6 @@ func (s *RunningHubService) GetMediaFile(ctx context.Context, id string) (Runnin
 
 // ProxyRHFile fetches a file from RunningHub using any enabled account key
 // and returns the raw response body for the caller to stream to the browser.
-// This allows admin UI to preview workflow node default files (image/video/audio)
-// without exposing API keys to the frontend.
 func (s *RunningHubService) ProxyRHFile(ctx context.Context, fileName string) (*http.Response, error) {
 	a, err := s.anyAccount(ctx)
 	if err != nil {

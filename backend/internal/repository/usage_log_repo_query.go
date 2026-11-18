@@ -95,8 +95,20 @@ func (r *usageLogRepository) Delete(ctx context.Context, id int64) error {
 // UsageLogFilters represents filters for usage log queries
 type UsageLogFilters = usagestats.UsageLogFilters
 
-// ListWithFilters lists usage logs with optional filters (for admin)
+// ListWithFilters lists usage logs with optional filters (for user and admin),
+// merging settled RunningHub AI app tasks at query time when applicable (§3.12, D-11).
 func (r *usageLogRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
+	src := normalizeUsageSourceFilter(filters.Source)
+	if src == UsageSourceAIApp && !r.hasRunningHubTasksTable(ctx) {
+		return []service.UsageLog{}, paginationResultFromTotal(0, params), nil
+	}
+	if r.hasRunningHubTasksTable(ctx) && (filters.Cursor != "" || aiAppMatchesUsageFilters(filters)) {
+		return r.listMergedUsageWithAIApps(ctx, params, filters)
+	}
+	if !modelMatchesUsageFilters(filters) {
+		return []service.UsageLog{}, paginationResultFromTotal(0, params), nil
+	}
+
 	conditions := make([]string, 0, 9)
 	args := make([]any, 0, 9)
 
@@ -155,8 +167,15 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		return nil, nil, err
 	}
 
-	if err := r.hydrateUsageLogAssociations(ctx, logs); err != nil {
-		return nil, nil, err
+	if r.client != nil {
+		if err := r.hydrateUsageLogAssociations(ctx, logs); err != nil {
+			return nil, nil, err
+		}
+	}
+	for i := range logs {
+		if logs[i].Source == "" {
+			logs[i].Source = UsageSourceModel
+		}
 	}
 	return logs, page, nil
 }

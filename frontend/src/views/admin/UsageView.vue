@@ -133,6 +133,7 @@
             :default-sort-order="'desc'"
             @sort="handleSort"
             @userClick="handleUserClick"
+            @requestIdClick="handleRequestIdClick"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
           />
           <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
@@ -318,9 +319,14 @@ const getNumericQueryValue = (value: string | null | Array<string | null> | unde
 }
 
 const applyRouteQueryFilters = () => {
-  const queryStartDate = getSingleQueryValue(route.query.start_date)
-  const queryEndDate = getSingleQueryValue(route.query.end_date)
-  const queryUserId = getNumericQueryValue(route.query.user_id)
+  const query = route?.query
+  if (!query) return
+  const queryStartDate = getSingleQueryValue(query.start_date)
+  const queryEndDate = getSingleQueryValue(query.end_date)
+  const queryUserId = getNumericQueryValue(query.user_id)
+  const querySource = getSingleQueryValue(query.source)
+  const queryReqId = getSingleQueryValue(query.request_id) ?? getSingleQueryValue(query.task_id)
+  const queryTab = getSingleQueryValue(query.tab)
 
   if (queryStartDate) {
     startDate.value = queryStartDate
@@ -328,12 +334,23 @@ const applyRouteQueryFilters = () => {
   if (queryEndDate) {
     endDate.value = queryEndDate
   }
+  if (queryReqId && !queryStartDate && !queryEndDate) {
+    const end = new Date()
+    const start = new Date(end.getTime() - 31 * 24 * 60 * 60 * 1000)
+    startDate.value = formatLD(start)
+    endDate.value = formatLD(end)
+  }
 
   filters.value = {
     ...filters.value,
     user_id: queryUserId,
+    source: querySource === 'model' || querySource === 'ai_app' ? querySource : null,
+    request_id: queryReqId || '',
     start_date: startDate.value,
     end_date: endDate.value
+  }
+  if (queryTab === 'errors') {
+    activeTab.value = 'errors'
   }
   granularity.value = getGranularityForRange(startDate.value, endDate.value)
 }
@@ -544,8 +561,12 @@ const resetFilters = () => {
   const range = getLast24HoursRangeDates()
   startDate.value = range.start
   endDate.value = range.end
-  filters.value = { start_date: startDate.value, end_date: endDate.value, request_type: undefined, native_compaction_v2: null, billing_type: null, billing_mode: undefined }
+  filters.value = { start_date: startDate.value, end_date: endDate.value, source: null, request_id: '', request_type: undefined, native_compaction_v2: null, billing_type: null, billing_mode: undefined }
   granularity.value = getGranularityForRange(startDate.value, endDate.value)
+  applyFilters()
+}
+const handleRequestIdClick = (requestId: string) => {
+  filters.value = { ...filters.value, request_id: requestId }
   applyFilters()
 }
 const handlePageChange = (p: number) => { pagination.page = p; loadLogs() }
@@ -824,6 +845,8 @@ const loadAdminErrors = async () => {
       view: 'all',
       start_time: toRFC3339(filters.value.start_date),
       end_time: toRFC3339(filters.value.end_date, true),
+      source: filters.value.source || undefined,
+      request_id: filters.value.request_id?.trim() || undefined,
       user_id: filters.value.user_id ?? undefined,
       api_key_id: filters.value.api_key_id ?? undefined,
       account_id: filters.value.account_id ?? undefined,
@@ -869,6 +892,9 @@ onMounted(() => {
   void loadRouteUserFilterLabel()
   loadLogs()
   loadStats()
+  if (activeTab.value === 'errors') {
+    loadAdminErrors()
+  }
   loadModelStats(modelDistributionSource.value, true)
   window.setTimeout(() => {
     void loadChartData()

@@ -159,24 +159,45 @@ func (s *PaymentService) RequestRefund(ctx context.Context, oid, uid int64, reas
 	if err != nil {
 		return err
 	}
-	u, err := s.userRepo.GetByID(ctx, o.UserID)
-	if err != nil {
-		return fmt.Errorf("get user: %w", err)
-	}
-	if u.Balance < o.Amount {
-		return infraerrors.BadRequest("BALANCE_NOT_ENOUGH", "refund amount exceeds balance")
+	reqRefundAmt := o.Amount
+	if o.OrderType == payment.OrderTypeRHPoints {
+		if s.rhCreditsGranter == nil {
+			return infraerrors.ServiceUnavailable("RH_POINTS_UNAVAILABLE", "RunningHub points service is not configured")
+		}
+		origPts, remPts, expired, ierr := s.rhCreditsGranter.InspectPurchaseLotRefund(ctx, o.UserID, rhPaymentOrderLotKey(o))
+		if ierr != nil {
+			return infraerrors.BadRequest("LOT_NOT_FOUND", "未找到对应的积分批次")
+		}
+		if expired {
+			return infraerrors.BadRequest("LOT_EXPIRED", "积分批次已到期，不支持退款")
+		}
+		if remPts <= 0 || origPts <= 0 {
+			return infraerrors.BadRequest("NO_UNUSED_POINTS", "该订单积分已消耗完毕或冻结中，无可退额度")
+		}
+		reqRefundAmt = rhRound2(o.Amount * (remPts / origPts))
+		if reqRefundAmt <= 0 {
+			return infraerrors.BadRequest("NO_UNUSED_POINTS", "剩余未消耗积分折算金额不足 0.01")
+		}
+	} else {
+		u, err := s.userRepo.GetByID(ctx, o.UserID)
+		if err != nil {
+			return fmt.Errorf("get user: %w", err)
+		}
+		if u.Balance < o.Amount {
+			return infraerrors.BadRequest("BALANCE_NOT_ENOUGH", "refund amount exceeds balance")
+		}
 	}
 	nr := strings.TrimSpace(reason)
 	now := time.Now()
 	by := fmt.Sprintf("%d", uid)
-	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(oid), paymentorder.UserIDEQ(uid), paymentorder.StatusEQ(OrderStatusCompleted), paymentorder.OrderTypeEQ(payment.OrderTypeBalance)).SetStatus(OrderStatusRefundRequested).SetRefundRequestedAt(now).SetRefundRequestReason(nr).SetRefundRequestedBy(by).SetRefundAmount(o.Amount).Save(ctx)
+	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(oid), paymentorder.UserIDEQ(uid), paymentorder.StatusEQ(OrderStatusCompleted), paymentorder.OrderTypeIn(payment.OrderTypeBalance, payment.OrderTypeRHPoints)).SetStatus(OrderStatusRefundRequested).SetRefundRequestedAt(now).SetRefundRequestReason(nr).SetRefundRequestedBy(by).SetRefundAmount(reqRefundAmt).Save(ctx)
 	if err != nil {
 		return fmt.Errorf("update: %w", err)
 	}
 	if c == 0 {
 		return infraerrors.Conflict("CONFLICT", "order status changed")
 	}
-	s.writeAuditLog(ctx, oid, "REFUND_REQUESTED", fmt.Sprintf("user:%d", uid), map[string]any{"amount": o.Amount, "reason": nr})
+	s.writeAuditLog(ctx, oid, "REFUND_REQUESTED", fmt.Sprintf("user:%d", uid), map[string]any{"amount": reqRefundAmt, "reason": nr})
 	return nil
 }
 
@@ -188,8 +209,8 @@ func (s *PaymentService) validateRefundRequest(ctx context.Context, oid, uid int
 	if o.UserID != uid {
 		return nil, infraerrors.Forbidden("FORBIDDEN", "no permission")
 	}
-	if o.OrderType != payment.OrderTypeBalance {
-		return nil, infraerrors.BadRequest("INVALID_ORDER_TYPE", "only balance orders can request refund")
+	if o.OrderType != payment.OrderTypeBalance && o.OrderType != payment.OrderTypeRHPoints {
+		return nil, infraerrors.BadRequest("INVALID_ORDER_TYPE", "only balance and rh_points orders can request refund")
 	}
 	if o.Status != OrderStatusCompleted {
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "only completed orders can request refund")
@@ -231,6 +252,39 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if math.IsNaN(amt) || math.IsInf(amt, 0) {
 		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
 	}
+	// rh_points orders strictly refund only the unused & unexpired portion of the lot (§3.11);
+	// expired lots cannot be refunded even by admin.
+	var rhDeductPts float64
+	if o.OrderType == payment.OrderTypeRHPoints {
+		if s.rhCreditsGranter == nil {
+			return nil, nil, infraerrors.ServiceUnavailable("RH_POINTS_UNAVAILABLE", "RunningHub points service is not configured")
+		}
+		origPts, remPts, expired, ierr := s.rhCreditsGranter.InspectPurchaseLotRefund(ctx, o.UserID, rhPaymentOrderLotKey(o))
+		if ierr != nil {
+			return nil, nil, infraerrors.BadRequest("LOT_NOT_FOUND", "未找到对应的积分批次")
+		}
+		if expired {
+			return nil, nil, infraerrors.BadRequest("LOT_EXPIRED", "积分批次已到期，不支持退款")
+		}
+		if remPts <= 0 || origPts <= 0 {
+			return nil, nil, infraerrors.BadRequest("NO_UNUSED_POINTS", "该订单积分已消耗完毕或冻结中，无可退额度")
+		}
+		maxRefundAmt := rhRound2(o.Amount * (remPts / origPts))
+		if maxRefundAmt <= 0 {
+			return nil, nil, infraerrors.BadRequest("NO_UNUSED_POINTS", "剩余未消耗积分折算金额不足 0.01")
+		}
+		orderCurrency := PaymentOrderCurrency(o)
+		if amt <= 0 {
+			amt = maxRefundAmt
+			rhDeductPts = remPts
+		} else {
+			if amt-maxRefundAmt > paymentAmountToleranceForCurrency(orderCurrency) {
+				return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "退款金额超过未消耗积分对应比例")
+			}
+			ratio := math.Min(1.0, amt/o.Amount)
+			rhDeductPts = math.Min(remPts, rhRound6(origPts*ratio))
+		}
+	}
 	if amt <= 0 {
 		amt = o.Amount
 	}
@@ -246,7 +300,12 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if rr == "" {
 		rr = fmt.Sprintf("refund order:%d", o.ID)
 	}
-	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, Reason: rr, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone}
+	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, Reason: rr, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone, RHPointsToDeduct: rhDeductPts}
+	if o.OrderType == payment.OrderTypeRHPoints {
+		p.DeductBalance = true
+		p.DeductionType = payment.DeductionTypeRHPoints
+		return p, nil, nil
+	}
 	if deduct {
 		if er := s.prepDeduct(ctx, o, p, force); er != nil {
 			return nil, er, nil
@@ -348,6 +407,31 @@ func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*Ref
 		} else {
 			slog.Warn("skipping subscription deduction on retry (previous rollback failed)", "orderID", p.OrderID)
 			p.SubDaysToDeduct = 0
+		}
+	}
+	if p.DeductionType == payment.DeductionTypeRHPoints && p.RHPointsToDeduct > 0 {
+		if !s.hasAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED") {
+			if s.rhCreditsGranter == nil {
+				s.restoreStatus(ctx, p)
+				return nil, errors.New("RunningHub credits granter is unavailable")
+			}
+			orderKey := rhPaymentOrderLotKey(p.Order)
+			deductedPts, _, derr := s.rhCreditsGranter.RefundPurchaseLot(
+				ctx,
+				p.Order.UserID,
+				orderKey,
+				p.RHPointsToDeduct,
+				fmt.Sprintf("refund_purchase:%d:%d", p.OrderID, time.Now().UnixNano()),
+				p.Reason,
+			)
+			if derr != nil {
+				s.restoreStatus(ctx, p)
+				return nil, fmt.Errorf("deduct rh_points lot: %w", derr)
+			}
+			p.RHPointsToDeduct = deductedPts
+		} else {
+			slog.Warn("skipping rh_points deduction on retry (previous rollback failed)", "orderID", p.OrderID)
+			p.RHPointsToDeduct = 0
 		}
 	}
 	resp, err := s.gwRefund(ctx, p)
@@ -668,6 +752,12 @@ func (s *PaymentService) returnHeldRefundDeduction(ctx context.Context, p *Refun
 			return fmt.Errorf("return held subscription deduction: %w", err)
 		}
 	}
+	if p.DeductionType == payment.DeductionTypeRHPoints && p.RHPointsToDeduct > 0 && s.rhCreditsGranter != nil {
+		orderKey := rhPaymentOrderLotKey(p.Order)
+		if err := s.rhCreditsGranter.RestorePurchaseLotPoints(ctx, p.Order.UserID, orderKey, p.RHPointsToDeduct, fmt.Sprintf("restore_pending_refund:%d", p.OrderID), "退款失败恢复积分"); err != nil {
+			return fmt.Errorf("return held rh_points deduction: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -700,6 +790,7 @@ type refundPendingAuditDetail struct {
 	BalanceDeducted     float64 `json:"balanceDeducted"`
 	SubDaysDeducted     int     `json:"subDaysDeducted"`
 	SubscriptionID      int64   `json:"subscriptionID,omitempty"`
+	RHPointsDeducted    float64 `json:"rhPointsDeducted,omitempty"`
 	// requestedAt 取自审计记录的创建时间，不参与序列化。
 	requestedAt time.Time
 }
@@ -713,6 +804,7 @@ func (d refundPendingAuditDetail) applyTo(p *RefundPlan) {
 	p.BalanceToDeduct = d.BalanceDeducted
 	p.SubDaysToDeduct = d.SubDaysDeducted
 	p.SubscriptionID = d.SubscriptionID
+	p.RHPointsToDeduct = d.RHPointsDeducted
 }
 
 // latestRefundPendingDetail 读取最近一次 REFUND_PENDING 审计。没有记录视为旧订单（扣减已在
@@ -772,8 +864,8 @@ func (s *PaymentService) markRefundOk(ctx context.Context, p *RefundPlan) (*Refu
 	if err != nil {
 		return nil, fmt.Errorf("mark refund: %w", err)
 	}
-	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
-	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
+	s.writeAuditLog(ctx, p.OrderID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "rhPointsDeducted": p.RHPointsToDeduct, "force": p.Force})
+	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct, RHPointsDeducted: p.RHPointsToDeduct}, nil
 }
 
 func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Client, p *RefundPlan) (*RefundResult, error) {
@@ -786,7 +878,7 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 	if err != nil {
 		return nil, fmt.Errorf("mark refund: %w", err)
 	}
-	detail, err := json.Marshal(map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "force": p.Force})
+	detail, err := json.Marshal(map[string]any{"refundAmount": p.RefundAmount, "reason": p.Reason, "balanceDeducted": p.BalanceToDeduct, "rhPointsDeducted": p.RHPointsToDeduct, "force": p.Force})
 	if err != nil {
 		return nil, fmt.Errorf("marshal refund audit: %w", err)
 	}
@@ -798,7 +890,7 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 		Save(ctx); err != nil {
 		return nil, fmt.Errorf("write refund audit: %w", err)
 	}
-	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct}, nil
+	return &RefundResult{Success: true, BalanceDeducted: p.BalanceToDeduct, SubDaysDeducted: p.SubDaysToDeduct, RHPointsDeducted: p.RHPointsToDeduct}, nil
 }
 
 // markRefundPending 在网关未给出终态时保留已执行的扣减：若此时归还，用户可在 pending 期间
@@ -806,15 +898,16 @@ func (s *PaymentService) markRefundOkTx(ctx context.Context, client *dbent.Clien
 // 订单状态与审计记录同事务写入，确保终态收敛时能读到保留的扣减。
 func (s *PaymentService) markRefundPending(ctx context.Context, p *RefundPlan, resp *payment.RefundResponse) (_ *RefundResult, err error) {
 	detail, err := json.Marshal(refundPendingAuditDetail{
-		RefundID:        refundResponseID(resp),
-		RefundAmount:    p.RefundAmount,
-		Reason:          p.Reason,
-		Force:           p.Force,
-		DeductionHeld:   true,
-		DeductionType:   p.DeductionType,
-		BalanceDeducted: p.BalanceToDeduct,
-		SubDaysDeducted: p.SubDaysToDeduct,
-		SubscriptionID:  p.SubscriptionID,
+		RefundID:         refundResponseID(resp),
+		RefundAmount:     p.RefundAmount,
+		Reason:           p.Reason,
+		Force:            p.Force,
+		DeductionHeld:    true,
+		DeductionType:    p.DeductionType,
+		BalanceDeducted:  p.BalanceToDeduct,
+		SubDaysDeducted:  p.SubDaysToDeduct,
+		SubscriptionID:   p.SubscriptionID,
+		RHPointsDeducted: p.RHPointsToDeduct,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal refund pending audit: %w", err)
@@ -876,6 +969,14 @@ func (s *PaymentService) RollbackRefund(ctx context.Context, p *RefundPlan, gErr
 		if _, err := s.subscriptionSvc.ExtendSubscription(ctx, p.SubscriptionID, p.SubDaysToDeduct); err != nil {
 			slog.Error("[CRITICAL] subscription rollback failed", "orderID", p.OrderID, "subID", p.SubscriptionID, "days", p.SubDaysToDeduct, "error", err)
 			s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{"gatewayError": psErrMsg(gErr), "rollbackError": psErrMsg(err), "subDaysDeducted": p.SubDaysToDeduct})
+			return false
+		}
+	}
+	if p.DeductionType == payment.DeductionTypeRHPoints && p.RHPointsToDeduct > 0 && s.rhCreditsGranter != nil {
+		orderKey := rhPaymentOrderLotKey(p.Order)
+		if err := s.rhCreditsGranter.RestorePurchaseLotPoints(ctx, p.Order.UserID, orderKey, p.RHPointsToDeduct, fmt.Sprintf("restore_gw_fail:%d:%d", p.OrderID, time.Now().UnixNano()), "网关退款失败恢复积分"); err != nil {
+			slog.Error("[CRITICAL] rh_points rollback failed", "orderID", p.OrderID, "points", p.RHPointsToDeduct, "error", err)
+			s.writeAuditLog(ctx, p.OrderID, "REFUND_ROLLBACK_FAILED", "admin", map[string]any{"gatewayError": psErrMsg(gErr), "rollbackError": psErrMsg(err), "rhPointsDeducted": p.RHPointsToDeduct})
 			return false
 		}
 	}

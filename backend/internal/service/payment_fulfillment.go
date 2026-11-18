@@ -251,6 +251,8 @@ func (s *PaymentService) executeFulfillment(ctx context.Context, oid int64) erro
 		return s.ExecuteSubscriptionFulfillment(ctx, oid)
 	case payment.OrderTypeBalance:
 		return s.ExecuteBalanceFulfillment(ctx, oid)
+	case payment.OrderTypeRHPoints:
+		return s.ExecuteRHPointsFulfillment(ctx, oid)
 	default:
 		// 不支持的订单类型不履约：标记 FAILED 后正常返回，避免支付回调持续 500 重试。
 		s.rejectUnsupportedOrderType(ctx, o)
@@ -259,7 +261,9 @@ func (s *PaymentService) executeFulfillment(ctx context.Context, oid int64) erro
 }
 
 func isSupportedPaymentOrderType(orderType string) bool {
-	return orderType == payment.OrderTypeBalance || orderType == payment.OrderTypeSubscription
+	return orderType == payment.OrderTypeBalance ||
+		orderType == payment.OrderTypeSubscription ||
+		orderType == payment.OrderTypeRHPoints
 }
 
 func (s *PaymentService) rejectUnsupportedOrderType(ctx context.Context, o *dbent.PaymentOrder) {
@@ -457,7 +461,6 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 	if err := s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS"); err != nil {
 		return err
 	}
-	s.grantRHCreditsForOrder(ctx, o)
 	return nil
 }
 
@@ -616,9 +619,6 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	if err := s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS"); err != nil {
 		return err
 	}
-	// Award rh_credits proportional to the order amount and the yuan_to_coin exchange rate.
-	// This is best-effort: a grant failure must not fail the subscription itself.
-	s.grantRHCreditsForOrder(ctx, o)
 	return nil
 }
 
@@ -961,30 +961,106 @@ func (s *PaymentService) RetryFulfillment(ctx context.Context, oid int64) error 
 	return s.executeFulfillment(ctx, oid)
 }
 
-// grantRHCreditsForOrder awards rh_credits after a payment order completes.
-// It reads the yuan_to_coin exchange rate from runninghub_settings and calls
-// RHCreditsGranter.GrantRH. Failures are logged and swallowed — a grant failure
-// must never roll back or fail the payment that already completed.
-func (s *PaymentService) grantRHCreditsForOrder(ctx context.Context, o *dbent.PaymentOrder) {
+func rhPaymentOrderLotKey(o *dbent.PaymentOrder) string {
+	if o == nil {
+		return ""
+	}
+	if k := strings.TrimSpace(o.OutTradeNo); k != "" {
+		return k
+	}
+	return fmt.Sprintf("order_%d", o.ID)
+}
+
+func extractRHOrderPointsAndValidity(ctx context.Context, o *dbent.PaymentOrder, granter RHCreditsGranter) (totalPts float64, validityDays int, pkgName string, err error) {
+	validityDays = RunningHubCreditValidityDays
+	if o.SubscriptionDays != nil && *o.SubscriptionDays > 0 {
+		validityDays = *o.SubscriptionDays
+	}
+	if o.ProviderSnapshot != nil {
+		if tp := rhNumber(o.ProviderSnapshot["rh_total_points"]); tp != nil && *tp > 0 {
+			totalPts = *tp
+		}
+		if vd := rhInt(o.ProviderSnapshot["rh_validity_days"]); vd != nil && *vd > 0 {
+			validityDays = *vd
+		}
+		if nm, ok := o.ProviderSnapshot["rh_package_name"].(string); ok {
+			pkgName = nm
+		}
+	}
+	if totalPts <= 0 && o.PlanID != nil && *o.PlanID > 0 && granter != nil {
+		pkg, perr := granter.GetPointPackage(ctx, *o.PlanID)
+		if perr != nil {
+			return 0, 0, "", fmt.Errorf("lookup rh_points package %d: %w", *o.PlanID, perr)
+		}
+		totalPts = pkg.TotalPoints
+		if pkg.ValidityDays > 0 {
+			validityDays = pkg.ValidityDays
+		}
+		pkgName = pkg.Name
+	}
+	if totalPts <= 0 {
+		return 0, 0, "", errors.New("rh_points order missing point amount")
+	}
+	return totalPts, validityDays, pkgName, nil
+}
+
+// ExecuteRHPointsFulfillment fulfills an rh_points order by issuing a 31-day credit lot
+// idempotently keyed by order out_trade_no (§3.11, D-7, D-9).
+func (s *PaymentService) ExecuteRHPointsFulfillment(ctx context.Context, oid int64) error {
+	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	if err != nil {
+		return infraerrors.NotFound("NOT_FOUND", "order not found")
+	}
+	if o.OrderType != payment.OrderTypeRHPoints {
+		return infraerrors.BadRequest("INVALID_ORDER_TYPE", "order is not an rh_points order")
+	}
+	if o.Status == OrderStatusCompleted {
+		return nil
+	}
+	if psIsRefundStatus(o.Status) {
+		return infraerrors.BadRequest("INVALID_STATUS", "refund-related order cannot fulfill")
+	}
+	if o.Status != OrderStatusPaid && o.Status != OrderStatusFailed && o.Status != OrderStatusRecharging {
+		return infraerrors.BadRequest("INVALID_STATUS", "order cannot fulfill in status "+o.Status)
+	}
+	lease, err := s.acquirePaymentFulfillmentLease(ctx, o)
+	if err != nil {
+		return err
+	}
+	if lease == nil {
+		return nil
+	}
+	if err := s.doRHPoints(ctx, o, lease); err != nil {
+		s.markFailed(ctx, oid, lease, err)
+		return err
+	}
+	return nil
+}
+
+func (s *PaymentService) doRHPoints(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
 	if s.rhCreditsGranter == nil {
-		return
+		return errors.New("RunningHub credits granter is unavailable")
 	}
-	settings, err := s.rhCreditsGranter.GetSettings(ctx)
-	if err != nil || settings.YuanToCoin <= 0 {
-		slog.Warn("grantRHCreditsForOrder: could not read yuan_to_coin, skipping",
-			"orderID", o.ID, "err", err)
-		return
+	totalPts, validityDays, pkgName, err := extractRHOrderPointsAndValidity(ctx, o, s.rhCreditsGranter)
+	if err != nil {
+		return err
 	}
-	credits := o.Amount * settings.YuanToCoin
-	if credits <= 0 {
-		return
+	orderKey := rhPaymentOrderLotKey(o)
+	note := "购买积分包"
+	if strings.TrimSpace(pkgName) != "" {
+		note = "购买积分包：" + strings.TrimSpace(pkgName)
 	}
-	if _, grantErr := s.rhCreditsGranter.GrantRH(ctx, o.UserID, credits); grantErr != nil {
-		slog.Error("grantRHCreditsForOrder: GrantRH failed (payment already completed)",
-			"orderID", o.ID, "userID", o.UserID, "credits", credits, "err", grantErr)
-		return
+	if _, _, err := s.rhCreditsGranter.GrantRHLot(
+		ctx,
+		o.UserID,
+		"purchase",
+		orderKey,
+		"purchase:order:"+orderKey,
+		totalPts,
+		validityDays,
+		note,
+	); err != nil {
+		return fmt.Errorf("grant rh_points lot: %w", err)
 	}
-	slog.Info("grantRHCreditsForOrder: granted rh_credits",
-		"orderID", o.ID, "userID", o.UserID, "yuan", o.Amount,
-		"rate", settings.YuanToCoin, "credits", credits)
+	return s.markCompleted(ctx, o, lease, "RH_POINTS_SUCCESS")
 }
