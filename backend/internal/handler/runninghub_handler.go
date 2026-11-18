@@ -26,8 +26,14 @@ func rhError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, service.ErrRunningHubNotFound):
 		response.NotFound(c, err.Error())
+	case errors.Is(err, service.ErrRunningHubInvalidInput):
+		response.BadRequest(c, err.Error())
 	case errors.Is(err, service.ErrRunningHubInsufficient):
 		response.Error(c, http.StatusPaymentRequired, err.Error())
+	case errors.Is(err, service.ErrRunningHubDailyLimit):
+		response.Error(c, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, service.ErrRunningHubAppUnavailable):
+		response.Error(c, http.StatusServiceUnavailable, err.Error())
 	case errors.Is(err, service.ErrRunningHubPoolBusy):
 		response.Error(c, http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, service.ErrRunningHubNoDB):

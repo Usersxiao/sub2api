@@ -31,46 +31,46 @@ func TestRHLive_FullFlow(t *testing.T) {
 	e.s.baseURL, e.s.httpClient = real.baseURL, real.httpClient
 	e.settings(tier == RunningHubTierConsumer, tier == RunningHubTierEnterprise, 10)
 	e.user(1, 100000)
-	e.account("live", tier, 2)
-	_, err := e.db.ExecContext(e.ctx, `UPDATE runninghub_accounts SET api_key=$1`, key)
+	_, err := e.s.AddAccount(e.ctx, "live", tier, key, 3)
 	require.NoError(t, err)
 
 	w, err := e.s.CreateWorkflow(e.ctx, RunningHubWorkflowCreate{WebappID: os.Getenv("RH_LIVE_APP"), InstanceType: "plus"})
 	require.NoError(t, err)
-	t.Logf("工作流节点数: %d", len(w.NodeInfoList))
+	t.Logf("工作流节点数: %d 开放字段数: %d", len(w.NodeInfoList), len(w.FormSchema.Fields))
 	on := true
-	_, err = e.s.UpdateWorkflow(e.ctx, w.ID, RunningHubWorkflowUpdate{Enabled: &on})
+	w, err = e.s.UpdateWorkflow(e.ctx, w.ID, RunningHubWorkflowUpdate{Enabled: &on})
 	require.NoError(t, err)
 
-	var overrides []RunningHubNodeOverride
-	for _, n := range w.NodeInfoList {
-		ft, _ := n["fieldType"].(string)
+	inputs := map[string]any{}
+	for _, f := range w.FormSchema.Fields {
 		var path string
-		switch ft {
-		case "IMAGE":
+		switch f.Type {
+		case "image":
 			path = os.Getenv("RH_LIVE_IMAGE")
-		case "AUDIO":
+		case "audio":
 			path = os.Getenv("RH_LIVE_AUDIO")
 		default:
 			continue
 		}
-		f, err := os.Open(path)
+		if path == "" {
+			continue
+		}
+		file, err := os.Open(path)
 		require.NoError(t, err)
-		m, err := e.s.StageMedia(e.ctx, 1, false, f, filepath.Base(path), "")
-		_ = f.Close()
+		m, err := e.s.StageMedia(e.ctx, 1, false, file, filepath.Base(path), "")
+		_ = file.Close()
 		require.NoError(t, err)
-		overrides = append(overrides, RunningHubNodeOverride{NodeID: n["nodeId"].(string), FieldName: n["fieldName"].(string), FieldValue: m.Ref})
+		inputs[f.Key] = m.Ref
 	}
-	require.NotEmpty(t, overrides)
-	overrides = append(overrides, RunningHubNodeOverride{NodeID: "312", FieldName: "value", FieldValue: "832"})
+	require.NotEmpty(t, inputs)
 
-	task, err := e.s.Submit(e.ctx, 1, w.WebappID, RunningHubSubmitRequest{Nodes: overrides, RateMultiplier: 1})
+	task, err := e.s.Submit(e.ctx, 1, w.WebappID, RunningHubSubmitRequest{Inputs: inputs, RateMultiplier: 1})
 	require.NoError(t, err)
 	t.Logf("提交成功 task=%s 上游=%s 预扣=%.2f", task.ID, e.upstreamID(task.ID), task.ReservedRH)
 
 	start := time.Now()
 	for {
-		time.Sleep(20 * time.Second)
+		time.Sleep(10 * time.Second)
 		got, err := e.s.Query(e.ctx, 1, task.ID)
 		require.NoError(t, err)
 		if got.SettledAt != nil {

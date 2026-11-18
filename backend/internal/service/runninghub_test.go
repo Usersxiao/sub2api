@@ -9,11 +9,57 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
-func TestParseRHOutputs_EnterpriseMoney(t *testing.T) {
-	// Shape captured from a real enterprise-key run.
+func TestParseRHOutputs_PointMemberSettleMode(t *testing.T) {
+	// Captured shape from InfiniteTalk consumer point-plan member key (§9.1).
+	raw := json.RawMessage(`[{"fileUrl":"https://rh-images.xiaoyaoyou.com/out/talk.mp4","fileType":"mp4",
+		"taskCostTime":"1010","nodeId":"131","settleMode":"POINT","chargedPoint":"232.3",
+		"thirdPartyConsumeMoney":null,"consumeMoney":null,"consumeCoins":null}]`)
+	out := parseRHOutputs(raw)
+	require.Len(t, out.Files, 1)
+	require.Equal(t, "https://rh-images.xiaoyaoyou.com/out/talk.mp4", out.Files[0].URL)
+	require.Equal(t, "POINT", out.SettleMode)
+	require.NotNil(t, out.ChargedPoint)
+	require.InDelta(t, 232.3, *out.ChargedPoint, 1e-9)
+	require.NotNil(t, out.CostSeconds)
+	require.Equal(t, 1010, *out.CostSeconds)
+	require.Nil(t, out.Coins)
+	require.Nil(t, out.Money)
+
+	s := &RunningHubService{}
+	pts, err := s.costInPoints(context.Background(), out)
+	require.NoError(t, err)
+	require.NotNil(t, pts)
+	require.InDelta(t, 232.3, *pts, 1e-9)
+}
+
+func TestCostInPoints_PriorityOrder(t *testing.T) {
+	// If chargedPoint, consumeCoins, and consumeMoney are all present, chargedPoint wins,
+	// then consumeCoins, then consumeMoney * yuan_to_coin.
+	s := &RunningHubService{}
+	p := 88.5
+	c := 120.0
+	m := 3.5
+
+	pts, err := s.costInPoints(context.Background(), rhOutputs{ChargedPoint: &p, Coins: &c, Money: &m})
+	require.NoError(t, err)
+	require.InDelta(t, 88.5, *pts, 1e-9)
+
+	pts, err = s.costInPoints(context.Background(), rhOutputs{Coins: &c, Money: &m})
+	require.NoError(t, err)
+	require.InDelta(t, 120.0, *pts, 1e-9)
+
+	// Point-mode failure with nil chargedPoint resolves to 0.
+	pts, err = s.costInPoints(context.Background(), rhOutputs{SettleMode: "POINT"})
+	require.NoError(t, err)
+	require.NotNil(t, pts)
+	require.Zero(t, *pts)
+}
+
+func TestParseRHOutputs_EnterpriseMoneyAndObjectShape(t *testing.T) {
 	raw := json.RawMessage(`[{"fileUrl":"https://x/a.mp4","fileType":"mp4","taskCostTime":"1452","nodeId":"131",
 		"thirdPartyConsumeMoney":null,"consumeMoney":"2.421","consumeCoins":null}]`)
 	out := parseRHOutputs(raw)
@@ -23,37 +69,128 @@ func TestParseRHOutputs_EnterpriseMoney(t *testing.T) {
 	require.Nil(t, out.Coins)
 	require.NotNil(t, out.Money)
 	require.InDelta(t, 2.421, *out.Money, 1e-9)
+
+	// Object failure payload with cost field is also parsed cleanly.
+	failRaw := json.RawMessage(`{"failedReason":{"exception_message":"CUDA out of memory"},"settleMode":"POINT","chargedPoint":"0","consumeMoney":"0.3"}`)
+	failOut := parseRHOutputs(failRaw)
+	require.Equal(t, "POINT", failOut.SettleMode)
+	require.NotNil(t, failOut.ChargedPoint)
+	require.Zero(t, *failOut.ChargedPoint)
+	require.NotNil(t, failOut.Money)
+	require.InDelta(t, 0.3, *failOut.Money, 1e-9)
 }
 
 func TestParseRHOutputs_MultiFileTakesMaxNotSum(t *testing.T) {
-	raw := json.RawMessage(`[{"fileUrl":"a","consumeCoins":"120"},{"fileUrl":"b","consumeCoins":120}]`)
+	raw := json.RawMessage(`[{"fileUrl":"a","chargedPoint":"232.3","consumeCoins":"120"},{"fileUrl":"b","chargedPoint":232.3,"consumeCoins":120}]`)
 	out := parseRHOutputs(raw)
 	require.Len(t, out.Files, 2)
+	require.InDelta(t, 232.3, *out.ChargedPoint, 1e-9)
 	require.InDelta(t, 120, *out.Coins, 1e-9)
 }
 
-func TestMergeRHNodes(t *testing.T) {
+func TestMergeRHNodes_FormWhitelistAndFixedNodes(t *testing.T) {
+	mediaID := uuid.NewString()
 	base := []rhNode{
-		{"nodeId": "12", "fieldName": "image", "fieldValue": "default.jpg", "fieldType": "IMAGE"},
-		{"nodeId": "20", "fieldName": "value", "fieldValue": "1280"},
+		{"nodeId": "284", "fieldName": "image", "fieldValue": "default.jpg", "fieldType": "IMAGE"},
+		{"nodeId": "314", "fieldName": "prompt", "fieldValue": "orig", "fieldType": "STRING"},
+		{"nodeId": "312", "fieldName": "value", "fieldValue": "832", "fieldType": "LIST"},
 	}
-	out, err := mergeRHNodes(base, []RunningHubNodeOverride{{NodeID: "20", FieldName: "value", FieldValue: "832"}})
-	require.NoError(t, err)
-	require.Equal(t, "832", out[1]["fieldValue"])
-	require.Equal(t, "IMAGE", out[0]["fieldType"])
-	require.Equal(t, "1280", base[1]["fieldValue"], "base must not be mutated")
+	fixed := []RunningHubNodeOverride{
+		{NodeID: "312", FieldName: "value", FieldValue: "832"},
+	}
+	schema := RHFormSchema{
+		Version: 1,
+		Fields: []RHFormField{
+			{Key: "portrait", Node: "284", Field: "image", Type: "image", Label: "人像照片", Required: true},
+			{Key: "prompt", Node: "314", Field: "prompt", Type: "text", Label: "动作描述", Default: "默认提示词", Limits: &RHFormFieldLimits{MaxLength: 20}},
+		},
+	}
 
-	_, err = mergeRHNodes(base, []RunningHubNodeOverride{{NodeID: "99", FieldName: "x", FieldValue: 1}})
-	require.Error(t, err)
+	// Valid submission populates open fields, applies default for omitted text field, and locks fixed node 312 to 832.
+	out, err := mergeRHNodes(base, schema, fixed, map[string]any{
+		"portrait": "media:" + mediaID,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "media:"+mediaID, out[0]["fieldValue"])
+	require.Equal(t, "默认提示词", out[1]["fieldValue"])
+	require.Equal(t, "832", out[2]["fieldValue"])
+	require.Equal(t, "default.jpg", base[0]["fieldValue"], "base must not be mutated")
+
+	// Attempting to override non-open resolution node 312 via node_info_list is rejected!
+	_, err = mergeRHNodes(base, schema, fixed, nil, []RunningHubNodeOverride{
+		{NodeID: "312", FieldName: "value", FieldValue: "1280"},
+	})
+	require.ErrorIs(t, err, ErrRunningHubInvalidInput)
+
+	// Attempting to pass unknown input key is rejected!
+	_, err = mergeRHNodes(base, schema, fixed, map[string]any{
+		"portrait": "media:" + mediaID,
+		"size":     "1280",
+	}, nil)
+	require.ErrorIs(t, err, ErrRunningHubInvalidInput)
+
+	// Upload field rejects non-media URLs/filenames!
+	_, err = mergeRHNodes(base, schema, fixed, map[string]any{
+		"portrait": "https://evil.example/a.png",
+	}, nil)
+	require.ErrorIs(t, err, ErrRunningHubInvalidInput)
+
+	// Text maxLength limit is enforced!
+	_, err = mergeRHNodes(base, schema, fixed, map[string]any{
+		"portrait": "media:" + mediaID,
+		"prompt":   strings.Repeat("字", 25),
+	}, nil)
+	require.ErrorIs(t, err, ErrRunningHubInvalidInput)
 }
 
-func TestUpstreamPost_QueueMaxedIsSentinel(t *testing.T) {
-	srv := stubRH(func(r *http.Request) string {
+func TestRHCipher_EncryptDecryptAndRedaction(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	c, err := newRHCipher(key)
+	require.NoError(t, err)
+
+	enc1, err := c.Encrypt("rh-secret-key-9876")
+	require.NoError(t, err)
+	enc2, err := c.Encrypt("rh-secret-key-9876")
+	require.NoError(t, err)
+	require.NotEqual(t, enc1, enc2, "random nonce must produce distinct ciphertexts")
+	require.NotContains(t, string(enc1), "rh-secret-key")
+
+	dec, err := c.Decrypt(enc1)
+	require.NoError(t, err)
+	require.Equal(t, "rh-secret-key-9876", dec)
+	require.Equal(t, "9876", rhKeyLast4(dec))
+
+	// Tampered ciphertext must fail authentication.
+	enc1[len(enc1)-1] ^= 0xff
+	_, err = c.Decrypt(enc1)
+	require.Error(t, err)
+
+	// Redaction strips raw keys, query secrets, and bearer tokens.
+	dirty := `GET https://www.runninghub.cn/api?apiKey=secretkey1234&s=whsec999 Authorization: Bearer tok_abcdef12345 raw=myrawsecret`
+	clean := redactRHString(dirty, "myrawsecret")
+	require.NotContains(t, clean, "secretkey1234")
+	require.NotContains(t, clean, "whsec999")
+	require.NotContains(t, clean, "tok_abcdef12345")
+	require.NotContains(t, clean, "myrawsecret")
+}
+
+func TestUpstreamPost_QueueMaxedAndInsufficientBalanceSentinels(t *testing.T) {
+	srv421 := stubRH(func(r *http.Request) string {
 		return `{"code":421,"msg":"TASK_QUEUE_MAXED","data":null}`
 	})
-	s := &RunningHubService{baseURL: "http://rh.test", httpClient: srv}
+	s := &RunningHubService{baseURL: "http://rh.test", httpClient: srv421}
 	_, err := s.upstreamPost(context.Background(), "/task/openapi/ai-app/run", "k", map[string]any{})
 	require.ErrorIs(t, err, errRHQueueMaxed)
+
+	srv605 := stubRH(func(r *http.Request) string {
+		return `{"code":605,"msg":"NOT_ENOUGH_BALANCE","data":null}`
+	})
+	s.httpClient = srv605
+	_, err = s.upstreamPost(context.Background(), "/task/openapi/ai-app/run", "k", map[string]any{})
+	require.ErrorIs(t, err, errRHInsufficientBalance)
 }
 
 func TestUpstreamPost_BusinessError(t *testing.T) {
@@ -92,8 +229,6 @@ func (f rhStubTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(f(r))), Header: http.Header{}}, nil
 }
 
-// stubRH returns a client answering every request with body(r), so tests
-// run without binding a local listener.
 func stubRH(body func(*http.Request) string) *http.Client {
 	return &http.Client{Transport: rhStubTransport(body)}
 }
@@ -112,16 +247,23 @@ func TestFetchAppDetail(t *testing.T) {
 	require.Equal(t, 94, d.RunningSuccessRate)
 }
 
-func TestRHEstimateCoins(t *testing.T) {
-	// Matches the official 计费说明 rate card.
-	require.InDelta(t, 1.5, rhEstimateCoins(75, "lite"), 1e-9)
-	require.InDelta(t, 15, rhEstimateCoins(75, "standard"), 1e-9)
-	require.InDelta(t, 30, rhEstimateCoins(75, "plus"), 1e-9)
-	require.InDelta(t, 45, rhEstimateCoins(75, "ultra"), 1e-9)
-	require.InDelta(t, 561.2, rhEstimateCoins(1403, "Plus"), 1e-9, "tier match is case-insensitive")
-	// Unknown or empty tier falls back to standard, matching RunningHub's default.
-	require.InDelta(t, 15, rhEstimateCoins(75, ""), 1e-9)
-	require.InDelta(t, 15, rhEstimateCoins(75, "mystery"), 1e-9)
-	// Unknown runtime yields no estimate so the caller can fall back.
+func TestRHEstimateCoinsAndDriftHash(t *testing.T) {
+	// Matches §2.2 consumer point-plan rate card (0.03 / 0.17 / 0.23 / 0.45 pts/sec).
+	require.InDelta(t, 3.0, rhEstimateCoins(100, "lite"), 1e-6)
+	require.InDelta(t, 17.0, rhEstimateCoins(100, "standard"), 1e-6)
+	require.InDelta(t, 232.3, rhEstimateCoins(1010, "Plus"), 1e-6)
+	require.InDelta(t, 45.0, rhEstimateCoins(100, "ultra"), 1e-6)
+	require.InDelta(t, 17.0, rhEstimateCoins(100, ""), 1e-6)
 	require.Zero(t, rhEstimateCoins(0, "plus"))
+
+	// Description-only changes do not alter upstream_hash or mark workflow broken (§3.2).
+	n1 := []rhNode{
+		{"nodeId": "284", "fieldName": "image", "fieldType": "IMAGE", "description": "上传人像"},
+		{"nodeId": "312", "fieldName": "value", "fieldType": "INT", "description": "最长边"},
+	}
+	n2 := []rhNode{
+		{"nodeId": "284", "fieldName": "image", "fieldType": "IMAGE", "description": "请上传清晰正面人像"},
+		{"nodeId": "312", "fieldName": "value", "fieldType": "INT", "description": "分辨率最长边"},
+	}
+	require.Equal(t, computeRHUpstreamHash(n1), computeRHUpstreamHash(n2))
 }

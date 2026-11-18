@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/lib/pq"
@@ -11,12 +12,79 @@ import (
 
 // ── Account management ────────────────────────────────────────────────────────
 
+func (s *RunningHubService) decryptAccountKey(enc []byte, legacyPlain string) (string, error) {
+	if len(enc) > 0 {
+		if s.cipher == nil {
+			return "", errRHCipherKeyInvalid
+		}
+		return s.cipher.Decrypt(enc)
+	}
+	if strings.TrimSpace(legacyPlain) != "" {
+		return strings.TrimSpace(legacyPlain), nil
+	}
+	return "", errors.New("RunningHub account has no API key")
+}
+
+// MigrateAccountKeys encrypts any legacy plaintext api_key rows into api_key_enc,
+// verifies round-trip decryption, populates api_key_last4, and clears api_key.
+func (s *RunningHubService) MigrateAccountKeys(ctx context.Context) error {
+	if s.db == nil {
+		return ErrRunningHubNoDB
+	}
+	if s.cipher == nil {
+		return errRHCipherKeyInvalid
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, COALESCE(api_key, '')
+		 FROM runninghub_accounts
+		 WHERE (api_key_enc IS NULL OR octet_length(api_key_enc) = 0)
+		   AND COALESCE(api_key, '') <> ''`)
+	if err != nil {
+		return err
+	}
+	type pendingRow struct {
+		id  int64
+		key string
+	}
+	var pending []pendingRow
+	for rows.Next() {
+		var r pendingRow
+		if err := rows.Scan(&r.id, &r.key); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		pending = append(pending, r)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, r := range pending {
+		plain := strings.TrimSpace(r.key)
+		enc, err := s.cipher.Encrypt(plain)
+		if err != nil {
+			return fmt.Errorf("encrypt account %d key: %w", r.id, err)
+		}
+		roundTrip, err := s.cipher.Decrypt(enc)
+		if err != nil || roundTrip != plain {
+			return fmt.Errorf("verify encrypted account %d key failed", r.id)
+		}
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE runninghub_accounts
+			 SET api_key_enc = $2, api_key_last4 = $3, api_key = '', updated_at = NOW()
+			 WHERE id = $1`,
+			r.id, enc, rhKeyLast4(plain)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *RunningHubService) ListAccounts(ctx context.Context) ([]RunningHubAccount, error) {
 	if s.db == nil {
 		return nil, ErrRunningHubNoDB
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, tier, max_concurrency, enabled, in_flight
+		`SELECT id, name, tier, COALESCE(api_key_last4, ''), COALESCE(api_key, ''), max_concurrency, enabled, in_flight
 		 FROM runninghub_accounts ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -25,8 +93,12 @@ func (s *RunningHubService) ListAccounts(ctx context.Context) ([]RunningHubAccou
 	out := []RunningHubAccount{} // non-nil so an empty pool encodes as [] rather than null
 	for rows.Next() {
 		var a RunningHubAccount
-		if err := rows.Scan(&a.ID, &a.Name, &a.Tier, &a.MaxConcurrency, &a.Enabled, &a.InFlight); err != nil {
+		var legacyPlain string
+		if err := rows.Scan(&a.ID, &a.Name, &a.Tier, &a.APIKeyLast4, &legacyPlain, &a.MaxConcurrency, &a.Enabled, &a.InFlight); err != nil {
 			return nil, err
+		}
+		if a.APIKeyLast4 == "" && legacyPlain != "" {
+			a.APIKeyLast4 = rhKeyLast4(legacyPlain)
 		}
 		out = append(out, a)
 	}
@@ -44,14 +116,21 @@ func (s *RunningHubService) AddAccount(ctx context.Context, name, tier, key stri
 	if key == "" {
 		return 0, errors.New("api_key is required")
 	}
+	if s.cipher == nil {
+		return 0, errRHCipherKeyInvalid
+	}
+	enc, err := s.cipher.Encrypt(key)
+	if err != nil {
+		return 0, err
+	}
 	if maxConc <= 0 {
 		maxConc = 3
 	}
 	var id int64
-	err := s.db.QueryRowContext(ctx,
-		`INSERT INTO runninghub_accounts(name,tier,api_key,max_concurrency)
-		 VALUES($1,$2,$3,$4) RETURNING id`,
-		strings.TrimSpace(name), tier, key, maxConc).Scan(&id)
+	err = s.db.QueryRowContext(ctx,
+		`INSERT INTO runninghub_accounts(name, tier, api_key, api_key_enc, api_key_last4, max_concurrency)
+		 VALUES($1, $2, '', $3, $4, $5) RETURNING id`,
+		strings.TrimSpace(name), tier, enc, rhKeyLast4(key), maxConc).Scan(&id)
 	return id, err
 }
 
@@ -69,18 +148,36 @@ func (s *RunningHubService) UpdateAccount(ctx context.Context, id int64, u Runni
 	if u.MaxConcurrency != nil && *u.MaxConcurrency <= 0 {
 		return errors.New("max_concurrency must be positive")
 	}
-	if u.APIKey != nil && strings.TrimSpace(*u.APIKey) == "" {
-		u.APIKey = nil // empty means "keep current key"
+	var encKey []byte
+	var last4 *string
+	clearPlain := false
+	if u.APIKey != nil {
+		trimmed := strings.TrimSpace(*u.APIKey)
+		if trimmed != "" {
+			if s.cipher == nil {
+				return errRHCipherKeyInvalid
+			}
+			enc, err := s.cipher.Encrypt(trimmed)
+			if err != nil {
+				return err
+			}
+			encKey = enc
+			l4 := rhKeyLast4(trimmed)
+			last4 = &l4
+			clearPlain = true
+		}
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE runninghub_accounts SET
 		   name            = COALESCE($2, name),
 		   max_concurrency = COALESCE($3, max_concurrency),
 		   enabled         = COALESCE($4, enabled),
-		   api_key         = COALESCE($5, api_key),
+		   api_key_enc     = COALESCE($5, api_key_enc),
+		   api_key_last4   = COALESCE($6, api_key_last4),
+		   api_key         = CASE WHEN $7 THEN '' ELSE api_key END,
 		   updated_at      = NOW()
 		 WHERE id = $1`,
-		id, u.Name, u.MaxConcurrency, u.Enabled, u.APIKey)
+		id, u.Name, u.MaxConcurrency, u.Enabled, encKey, last4, clearPlain)
 	if err != nil {
 		return err
 	}
@@ -132,6 +229,8 @@ func (s *RunningHubService) pickAccount(ctx context.Context, exclude []int64) (r
 	}
 	for _, tier := range tiers {
 		var a rhAccountRow
+		var enc []byte
+		var legacyPlain string
 		err := s.db.QueryRowContext(ctx,
 			`WITH picked AS (
 			   SELECT id FROM runninghub_accounts
@@ -143,9 +242,15 @@ func (s *RunningHubService) pickAccount(ctx context.Context, exclude []int64) (r
 			 SET in_flight = ra.in_flight + 1, last_picked_at = NOW(), updated_at = NOW()
 			 FROM picked
 			 WHERE ra.id = picked.id
-			 RETURNING ra.id, ra.name, ra.tier, ra.api_key, ra.max_concurrency, ra.enabled, ra.in_flight`,
-			tier, pq.Array(exclude)).Scan(&a.ID, &a.Name, &a.Tier, &a.APIKey, &a.MaxConcurrency, &a.Enabled, &a.InFlight)
+			 RETURNING ra.id, ra.name, ra.tier, ra.api_key_enc, COALESCE(ra.api_key, ''), COALESCE(ra.api_key_last4, ''), ra.max_concurrency, ra.enabled, ra.in_flight`,
+			tier, pq.Array(exclude)).Scan(&a.ID, &a.Name, &a.Tier, &enc, &legacyPlain, &a.APIKeyLast4, &a.MaxConcurrency, &a.Enabled, &a.InFlight)
 		if err == nil {
+			key, kerr := s.decryptAccountKey(enc, legacyPlain)
+			if kerr != nil {
+				s.releaseAccount(ctx, a.ID)
+				return rhAccountRow{}, kerr
+			}
+			a.APIKey = key
 			return a, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -159,15 +264,25 @@ func (s *RunningHubService) pickAccount(ctx context.Context, exclude []int64) (r
 // calls (apiCallDemo) that don't occupy upstream concurrency.
 func (s *RunningHubService) anyAccount(ctx context.Context) (rhAccountRow, error) {
 	var a rhAccountRow
+	var enc []byte
+	var legacyPlain string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, tier, api_key, max_concurrency, enabled, in_flight
+		`SELECT id, name, tier, api_key_enc, COALESCE(api_key, ''), COALESCE(api_key_last4, ''), max_concurrency, enabled, in_flight
 		 FROM runninghub_accounts WHERE enabled
 		 ORDER BY (tier = 'consumer') DESC, in_flight, id LIMIT 1`).
-		Scan(&a.ID, &a.Name, &a.Tier, &a.APIKey, &a.MaxConcurrency, &a.Enabled, &a.InFlight)
+		Scan(&a.ID, &a.Name, &a.Tier, &enc, &legacyPlain, &a.APIKeyLast4, &a.MaxConcurrency, &a.Enabled, &a.InFlight)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, errors.New("no enabled RunningHub account")
 	}
-	return a, err
+	if err != nil {
+		return a, err
+	}
+	key, err := s.decryptAccountKey(enc, legacyPlain)
+	if err != nil {
+		return a, err
+	}
+	a.APIKey = key
+	return a, nil
 }
 
 func (s *RunningHubService) releaseAccount(ctx context.Context, id int64) {

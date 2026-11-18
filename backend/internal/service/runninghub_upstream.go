@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -14,11 +15,18 @@ import (
 	"strings"
 )
 
-// RunningHub business code returned (with HTTP 200) when an account's queue is full.
-// The task is rejected immediately, so the scheduler must move on to another account.
-const rhCodeQueueMaxed = 421
+// RunningHub business codes returned (typically with HTTP 200) in {code,msg,data}.
+const (
+	rhCodeQueueMaxed          = 421
+	rhCodeInsufficientBalance = 605
+	rhCodeTaskRunning         = 804
+	rhCodeTaskQueued          = 813
+)
 
-var errRHQueueMaxed = errors.New("RunningHub account queue is full")
+var (
+	errRHQueueMaxed          = errors.New("RunningHub account queue is full")
+	errRHInsufficientBalance = errors.New("RunningHub account has insufficient balance")
+)
 
 // rhEnvelope is the common {code,msg,data} wrapper of RunningHub OpenAPI responses.
 type rhEnvelope struct {
@@ -50,6 +58,9 @@ func (s *RunningHubService) decodeEnvelope(res *http.Response) (rhEnvelope, erro
 	if env.Code == rhCodeQueueMaxed {
 		return env, errRHQueueMaxed
 	}
+	if env.Code == rhCodeInsufficientBalance {
+		return env, fmt.Errorf("%w: %w", errRHInsufficientBalance, &RunningHubUpstreamError{Code: env.Code, Msg: env.Msg})
+	}
 	if env.Code != 0 {
 		return env, &RunningHubUpstreamError{Code: env.Code, Msg: env.Msg}
 	}
@@ -69,7 +80,7 @@ func (s *RunningHubService) upstreamPost(ctx context.Context, path, key string, 
 	req.Header.Set("Authorization", "Bearer "+key)
 	res, err := s.httpClient.Do(req)
 	if err != nil {
-		return rhEnvelope{}, err
+		return rhEnvelope{}, fmt.Errorf("%s", redactRHString(err.Error(), key))
 	}
 	return s.decodeEnvelope(res)
 }
@@ -131,7 +142,7 @@ func (s *RunningHubService) fetchAppNodes(ctx context.Context, key, webappID str
 	}
 	res, err := s.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", redactRHString(err.Error(), key))
 	}
 	env, err := s.decodeEnvelope(res)
 	if err != nil {
@@ -147,6 +158,35 @@ func (s *RunningHubService) fetchAppNodes(ctx context.Context, key, webappID str
 		data.NodeInfoList = []rhNode{}
 	}
 	return data.NodeInfoList, nil
+}
+
+// rhAccountStatus holds /uc/openapi/accountStatus fields (§2.1).
+type rhAccountStatus struct {
+	APIType           string  `json:"apiType"`
+	RemainPoint       float64 `json:"remainPoint"`
+	CurrentTaskCounts int     `json:"currentTaskCounts"`
+}
+
+func (s *RunningHubService) fetchAccountStatus(ctx context.Context, key string) (rhAccountStatus, error) {
+	env, err := s.upstreamPost(ctx, "/uc/openapi/accountStatus", key, map[string]any{"apiKey": key})
+	if err != nil {
+		return rhAccountStatus{}, err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(env.Data, &raw); err != nil {
+		return rhAccountStatus{}, fmt.Errorf("parse accountStatus: %w", err)
+	}
+	var st rhAccountStatus
+	st.APIType, _ = raw["apiType"].(string)
+	if p := rhNumber(raw["remainPoint"]); p != nil {
+		st.RemainPoint = *p
+	} else if p := rhNumber(raw["remainCoins"]); p != nil {
+		st.RemainPoint = *p
+	}
+	if c := rhInt(raw["currentTaskCounts"]); c != nil {
+		st.CurrentTaskCounts = *c
+	}
+	return st, nil
 }
 
 // uploadFile pushes a file to the given account and returns the upstream fileName.
@@ -172,7 +212,7 @@ func (s *RunningHubService) uploadFile(ctx context.Context, key, fileType, filen
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	res, err := s.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s", redactRHString(err.Error(), key))
 	}
 	env, err := s.decodeEnvelope(res)
 	if err != nil {
@@ -189,34 +229,67 @@ func (s *RunningHubService) uploadFile(ctx context.Context, key, fileType, filen
 }
 
 // rhOutputs is the parsed /task/openapi/outputs payload.
+// Consumer point-plan keys return settleMode="POINT" and chargedPoint;
+// legacy member keys return consumeCoins; enterprise keys return consumeMoney.
 type rhOutputs struct {
-	Files []RunningHubOutputFile
-	// Coins is consumeCoins (consumer keys); Money is consumeMoney in yuan (enterprise keys).
-	Coins, Money *float64
+	Files        []RunningHubOutputFile
+	SettleMode   string
+	ChargedPoint *float64
+	CostSeconds  *int
+	Coins        *float64
+	Money        *float64
 	Raw          json.RawMessage
 }
 
 type RunningHubOutputFile struct {
-	URL      string `json:"url"`
-	FileType string `json:"file_type"`
-	NodeID   string `json:"node_id,omitempty"`
+	URL       string `json:"url"`
+	FileType  string `json:"file_type"`
+	NodeID    string `json:"node_id,omitempty"`
+	ObjectKey string `json:"object_key,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
 }
 
 func parseRHOutputs(data json.RawMessage) rhOutputs {
 	out := rhOutputs{Raw: data}
-	var items []map[string]any
-	if err := json.Unmarshal(data, &items); err != nil {
-		return out
-	}
-	for _, it := range items {
+	absorb := func(it map[string]any) {
+		if it == nil {
+			return
+		}
 		if u, _ := it["fileUrl"].(string); u != "" {
 			ft, _ := it["fileType"].(string)
 			nid, _ := it["nodeId"].(string)
 			out.Files = append(out.Files, RunningHubOutputFile{URL: u, FileType: ft, NodeID: nid})
 		}
+		if sm, _ := it["settleMode"].(string); strings.TrimSpace(sm) != "" && out.SettleMode == "" {
+			out.SettleMode = strings.TrimSpace(sm)
+		}
 		// Each output item repeats the task-level cost, so take the max rather than summing.
+		out.ChargedPoint = maxPtr(out.ChargedPoint, rhNumber(it["chargedPoint"]))
 		out.Coins = maxPtr(out.Coins, rhNumber(it["consumeCoins"]))
 		out.Money = maxPtr(out.Money, rhNumber(it["consumeMoney"]))
+		out.CostSeconds = maxIntPtr(out.CostSeconds, rhInt(it["taskCostTime"]))
+	}
+
+	var items []map[string]any
+	if err := json.Unmarshal(data, &items); err == nil {
+		for _, it := range items {
+			absorb(it)
+		}
+		return out
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(data, &obj); err == nil && obj != nil {
+		absorb(obj)
+		for _, listKey := range []string{"outputs", "fileList", "items"} {
+			if arr, ok := obj[listKey].([]any); ok {
+				for _, elem := range arr {
+					if m, ok := elem.(map[string]any); ok {
+						absorb(m)
+					}
+				}
+			}
+		}
 	}
 	return out
 }
@@ -224,16 +297,41 @@ func parseRHOutputs(data json.RawMessage) rhOutputs {
 func rhNumber(v any) *float64 {
 	switch x := v.(type) {
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil
+		}
 		return &x
 	case string:
-		if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil {
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return nil
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return &f
 		}
 	}
 	return nil
 }
 
+func rhInt(v any) *int {
+	if f := rhNumber(v); f != nil {
+		n := int(math.Round(*f))
+		return &n
+	}
+	return nil
+}
+
 func maxPtr(a, b *float64) *float64 {
+	if a == nil {
+		return b
+	}
+	if b == nil || *a >= *b {
+		return a
+	}
+	return b
+}
+
+func maxIntPtr(a, b *int) *int {
 	if a == nil {
 		return b
 	}
