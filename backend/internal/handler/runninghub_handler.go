@@ -268,7 +268,7 @@ func (h *RunningHubHandler) ListMyPointsOrders(c *gin.Context) {
 		Page:      page,
 		PageSize:  pageSize,
 		Status:    c.Query("status"),
-		OrderType: payment.OrderTypeRHPoints,
+		OrderType: c.Query("order_type"),
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -295,9 +295,10 @@ func (h *RunningHubHandler) GetPointsOrder(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	if order.OrderType != payment.OrderTypeRHPoints {
-		response.NotFound(c, "order not found")
-		return
+	if order.Status == service.OrderStatusPending && strings.TrimSpace(order.OutTradeNo) != "" {
+		if verified, verr := h.paymentSvc.VerifyOrderByOutTradeNo(c.Request.Context(), order.OutTradeNo, uid); verr == nil && verified != nil {
+			order = verified
+		}
 	}
 	response.Success(c, sanitizePaymentOrderForResponse(order))
 }

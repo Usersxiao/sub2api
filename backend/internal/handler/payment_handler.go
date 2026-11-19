@@ -380,6 +380,11 @@ func (h *PaymentHandler) GetOrder(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if order.Status == service.OrderStatusPending && strings.TrimSpace(order.OutTradeNo) != "" {
+		if verified, verr := h.paymentService.VerifyOrderByOutTradeNo(c.Request.Context(), order.OutTradeNo, subject.UserID); verr == nil && verified != nil {
+			order = verified
+		}
+	}
 	response.Success(c, sanitizePaymentOrderForResponse(order))
 }
 
@@ -650,6 +655,8 @@ type PaymentOrderResult struct {
 	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
 	PlanID              *int64     `json:"plan_id,omitempty"`
 	ProviderInstanceID  *string    `json:"provider_instance_id,omitempty"`
+	PayURL              *string    `json:"pay_url,omitempty"`
+	QrCode              *string    `json:"qr_code,omitempty"`
 }
 
 func sanitizePaymentOrdersForResponse(orders []*dbent.PaymentOrder) []PaymentOrderResult {
@@ -689,6 +696,8 @@ func sanitizePaymentOrderForResponse(order *dbent.PaymentOrder) *PaymentOrderRes
 		RefundRequestReason: order.RefundRequestReason,
 		PlanID:              order.PlanID,
 		ProviderInstanceID:  order.ProviderInstanceID,
+		PayURL:              order.PayURL,
+		QrCode:              order.QrCode,
 	}
 }
 
