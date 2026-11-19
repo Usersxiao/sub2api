@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -613,6 +614,28 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	if err := s.ensurePaymentSubscriptionAssigned(ctx, o, gid, days); err != nil {
 		return err
 	}
+	if s.rhCreditsGranter != nil {
+		subPts, planName := s.resolveSubscriptionOrderPoints(ctx, o, g)
+		if subPts > 0 {
+			orderKey := rhPaymentOrderLotKey(o)
+			note := "订阅会员赠送积分"
+			if strings.TrimSpace(planName) != "" {
+				note = "订阅会员赠送积分：" + strings.TrimSpace(planName)
+			}
+			if _, _, err := s.rhCreditsGranter.GrantRHLot(
+				ctx,
+				o.UserID,
+				"purchase",
+				orderKey,
+				"purchase:sub:"+orderKey,
+				subPts,
+				days,
+				note,
+			); err != nil {
+				return fmt.Errorf("grant subscription rh_points lot: %w", err)
+			}
+		}
+	}
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 		return err
 	}
@@ -620,6 +643,119 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 		return err
 	}
 	return nil
+}
+
+var subPlanPointsRe = regexp.MustCompile(`([0-9][0-9,]*)\s*(?:全局)?(?:创作)?积分`)
+
+func SubscriptionPlanIncludedPoints(plan *dbent.SubscriptionPlan) float64 {
+	if plan == nil {
+		return 0
+	}
+	for _, text := range []string{plan.Features, plan.Description} {
+		if m := subPlanPointsRe.FindStringSubmatch(text); len(m) >= 2 {
+			cleaned := strings.ReplaceAll(m[1], ",", "")
+			if v, err := strconv.ParseFloat(cleaned, 64); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	label := strings.ToLower(plan.Name + " " + plan.ProductName)
+	switch {
+	case strings.Contains(label, "max") || strings.Contains(label, "旗舰"):
+		return 35000
+	case strings.Contains(label, "pro") || strings.Contains(label, "专业"):
+		return 10000
+	case strings.Contains(label, "plus") || strings.Contains(label, "创作"):
+		return 3500
+	}
+	switch {
+	case plan.SortOrder >= 3 || plan.ID >= 3:
+		return 35000
+	case plan.SortOrder == 2 || plan.ID == 2:
+		return 10000
+	default:
+		return 3500
+	}
+}
+
+func PaymentOrderIncludedPoints(o *dbent.PaymentOrder) float64 {
+	if o == nil {
+		return 0
+	}
+	if o.ProviderSnapshot != nil {
+		if tp := rhNumber(o.ProviderSnapshot["rh_total_points"]); tp != nil && *tp > 0 {
+			return *tp
+		}
+		if pts := rhNumber(o.ProviderSnapshot["rh_points"]); pts != nil && *pts > 0 {
+			return *pts
+		}
+	}
+	if o.OrderType == payment.OrderTypeSubscription && o.PlanID != nil {
+		switch *o.PlanID {
+		case 1:
+			return 3500
+		case 2:
+			return 10000
+		case 3:
+			return 35000
+		}
+	}
+	return 0
+}
+
+func PaymentOrderPlanName(o *dbent.PaymentOrder) string {
+	if o == nil {
+		return ""
+	}
+	if o.ProviderSnapshot != nil {
+		if nm, ok := o.ProviderSnapshot["rh_package_name"].(string); ok && strings.TrimSpace(nm) != "" {
+			return strings.TrimSpace(nm)
+		}
+	}
+	if o.OrderType == payment.OrderTypeSubscription && o.PlanID != nil {
+		switch *o.PlanID {
+		case 1:
+			return "Plus 创作版"
+		case 2:
+			return "Pro 专业版"
+		case 3:
+			return "Max 旗舰版"
+		}
+	}
+	return ""
+}
+
+func (s *PaymentService) resolveSubscriptionOrderPoints(ctx context.Context, o *dbent.PaymentOrder, g *Group) (float64, string) {
+	if o == nil {
+		return 0, ""
+	}
+	var pts float64
+	var name string
+	if o.ProviderSnapshot != nil {
+		if tp := rhNumber(o.ProviderSnapshot["rh_total_points"]); tp != nil && *tp > 0 {
+			pts = *tp
+		}
+		if nm, ok := o.ProviderSnapshot["rh_package_name"].(string); ok {
+			name = strings.TrimSpace(nm)
+		}
+	}
+	if (pts <= 0 || name == "") && o.PlanID != nil && *o.PlanID > 0 && s.configService != nil {
+		if plan, err := s.configService.GetPlan(ctx, *o.PlanID); err == nil && plan != nil {
+			if pts <= 0 {
+				pts = SubscriptionPlanIncludedPoints(plan)
+			}
+			if name == "" {
+				name = strings.TrimSpace(plan.Name)
+			}
+		}
+	}
+	if name == "" && g != nil {
+		name = strings.TrimSpace(g.Name)
+	}
+	if pts <= 0 {
+		pts = PaymentOrderIncludedPoints(o)
+	}
+	return pts, name
 }
 
 func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *dbent.PaymentOrder, groupID int64, days int) error {

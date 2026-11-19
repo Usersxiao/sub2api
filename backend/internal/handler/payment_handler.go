@@ -69,6 +69,7 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 		ValidityUnit       string   `json:"validity_unit"`
 		Features           string   `json:"features"`
 		ProductName        string   `json:"product_name"`
+		IncludedPoints     float64  `json:"included_points"`
 		ForSale            bool     `json:"for_sale"`
 		SortOrder          int      `json:"sort_order"`
 	}
@@ -82,9 +83,11 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 			RateMultiplier: gi.RateMultiplier, PeakRateEnabled: gi.PeakRateEnabled,
 			PeakStart: gi.PeakStart, PeakEnd: gi.PeakEnd, PeakRateMultiplier: gi.PeakRateMultiplier,
 			Name: p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
-			Currency:     p.Currency,
-			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: p.Features,
-			ProductName: p.ProductName, ForSale: p.ForSale, SortOrder: p.SortOrder,
+			Currency:       p.Currency,
+			ValidityDays:   p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: p.Features,
+			ProductName:    p.ProductName,
+			IncludedPoints: service.SubscriptionPlanIncludedPoints(p),
+			ForSale:        p.ForSale, SortOrder: p.SortOrder,
 		})
 	}
 	response.Success(c, result)
@@ -134,9 +137,10 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 			WeeklyLimitUSD: gi.WeeklyLimitUSD, MonthlyLimitUSD: gi.MonthlyLimitUSD,
 			ModelScopes: gi.ModelScopes,
 			Name:        p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
-			Currency:     p.Currency,
-			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: parseFeatures(p.Features),
-			ProductName: p.ProductName,
+			Currency:       p.Currency,
+			ValidityDays:   p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: parseFeatures(p.Features),
+			ProductName:    p.ProductName,
+			IncludedPoints: service.SubscriptionPlanIncludedPoints(p),
 		})
 	}
 
@@ -202,6 +206,7 @@ type checkoutPlan struct {
 	ValidityUnit       string   `json:"validity_unit"`
 	Features           []string `json:"features"`
 	ProductName        string   `json:"product_name"`
+	IncludedPoints     float64  `json:"included_points"`
 }
 
 // parseFeatures splits a newline-separated features string into a string slice.
@@ -654,6 +659,8 @@ type PaymentOrderResult struct {
 	RefundRequestedBy   *string    `json:"refund_requested_by,omitempty"`
 	RefundRequestReason *string    `json:"refund_request_reason,omitempty"`
 	PlanID              *int64     `json:"plan_id,omitempty"`
+	Points              float64    `json:"points"`
+	PackageName         string     `json:"package_name,omitempty"`
 	ProviderInstanceID  *string    `json:"provider_instance_id,omitempty"`
 	PayURL              *string    `json:"pay_url,omitempty"`
 	QrCode              *string    `json:"qr_code,omitempty"`
@@ -695,6 +702,8 @@ func sanitizePaymentOrderForResponse(order *dbent.PaymentOrder) *PaymentOrderRes
 		RefundRequestedBy:   order.RefundRequestedBy,
 		RefundRequestReason: order.RefundRequestReason,
 		PlanID:              order.PlanID,
+		Points:              service.PaymentOrderIncludedPoints(order),
+		PackageName:         service.PaymentOrderPlanName(order),
 		ProviderInstanceID:  order.ProviderInstanceID,
 		PayURL:              order.PayURL,
 		QrCode:              order.QrCode,

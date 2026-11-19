@@ -261,6 +261,18 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		providerSnapshot["rh_bonus_points"] = rhPkg.BonusPoints
 		providerSnapshot["rh_total_points"] = rhPkg.TotalPoints
 		providerSnapshot["rh_validity_days"] = rhPkg.ValidityDays
+	} else if plan != nil {
+		if providerSnapshot == nil {
+			providerSnapshot = map[string]any{"schema_version": 2}
+		}
+		subPts := SubscriptionPlanIncludedPoints(plan)
+		subDays := psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit)
+		providerSnapshot["rh_package_id"] = plan.ID
+		providerSnapshot["rh_package_name"] = plan.Name
+		providerSnapshot["rh_points"] = subPts
+		providerSnapshot["rh_bonus_points"] = float64(0)
+		providerSnapshot["rh_total_points"] = subPts
+		providerSnapshot["rh_validity_days"] = subDays
 	}
 	if providerSnapshot != nil {
 		b.SetProviderSnapshot(providerSnapshot)
