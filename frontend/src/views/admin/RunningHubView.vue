@@ -1,35 +1,27 @@
 <template>
   <AppLayout>
-    <div class="space-y-6">
-      <!-- Header -->
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 class="text-xl font-semibold text-gray-900 dark:text-white">RunningHub AI 应用管理</h1>
-          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            管理 AI 应用表单与上下架、会员号池调度、按月有效积分包、用户积分批次流水与经营对账。
-          </p>
+    <div class="space-y-5">
+      <!-- Tabs (§3.8) -->
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 dark:border-dark-600">
+        <div class="flex flex-wrap gap-1" role="tablist">
+          <button
+            v-for="t in tabs"
+            :key="t.key"
+            type="button"
+            role="tab"
+            :aria-selected="tab === t.key"
+            class="-mb-px border-b-2 px-4 py-2.5 text-sm font-medium transition-colors"
+            :class="tab === t.key
+              ? 'border-primary-500 text-primary-600 dark:text-primary-400'
+              : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            @click="tab = t.key"
+          >
+            {{ t.label }}
+          </button>
         </div>
-        <button v-if="tab === 'accounts'" type="button" class="btn btn-primary shrink-0" @click="showAdd = true">
+        <button v-if="tab === 'accounts'" type="button" class="btn btn-primary mb-2 shrink-0" @click="showAdd = true">
           <Icon name="plus" size="md" class="mr-2" />
           添加账号
-        </button>
-      </div>
-
-      <!-- Tabs (§3.8) -->
-      <div class="flex flex-wrap gap-1 border-b border-gray-200 dark:border-dark-600" role="tablist">
-        <button
-          v-for="t in tabs"
-          :key="t.key"
-          type="button"
-          role="tab"
-          :aria-selected="tab === t.key"
-          class="-mb-px border-b-2 px-4 py-2 text-sm font-medium transition-colors"
-          :class="tab === t.key
-            ? 'border-primary-500 text-primary-600 dark:text-primary-400'
-            : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
-          @click="tab = t.key"
-        >
-          {{ t.label }}
         </button>
       </div>
 

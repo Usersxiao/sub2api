@@ -44,7 +44,7 @@
               </td>
               <td class="px-4 py-4 font-mono text-xs text-gray-600 dark:text-gray-300">{{ w.webapp_id }}</td>
               <td class="px-4 py-4 text-xs text-gray-600 dark:text-gray-300">
-                <div>{{ w.category || '未分类' }}</div>
+                <div>{{ categoryLabel(w.category) }}</div>
                 <div class="text-gray-400">{{ w.instance_type || 'standard' }}</div>
               </td>
               <td class="px-4 py-4 tabular-nums text-xs text-gray-700 dark:text-gray-300">
@@ -184,6 +184,17 @@ const emptyAdd = () => ({
   access_password: '',
 })
 const addForm = ref(emptyAdd())
+
+function categoryLabel(cat?: string | null) {
+  const c = (cat || '').trim().toLowerCase()
+  if (!c) return '未分类'
+  if (c === 'digital-human' || c === 'digital_human' || c === 'avatar') return '数字人'
+  if (c === 'video') return '视频生成'
+  if (c === 'image') return '图像生成'
+  if (c === 'audio' || c === 'voice') return '语音音频'
+  if (c === 'portrait') return '人像生成'
+  return cat!
+}
 
 function statusText(st: RunningHubWorkflowStatus) {
   switch (st) {
