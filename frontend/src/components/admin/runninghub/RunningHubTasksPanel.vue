@@ -51,6 +51,8 @@
                 <span class="rounded px-1.5 py-0.5 font-medium" :class="taskStatusClass(t.status)">{{ t.status }}</span>
                 <span class="ml-1 text-gray-400">{{ t.stage }}</span>
                 <div v-if="t.error" class="mt-0.5 max-w-[220px] truncate text-rose-600" :title="t.error">{{ t.error }}</div>
+                <div v-if="t.failure_reason" class="mt-0.5 max-w-[220px] truncate text-gray-500" :title="t.failure_reason">上游原因：{{ t.failure_reason }}</div>
+                <div v-if="t.mirror_pending" class="mt-0.5 text-amber-600" title="结果暂由 RunningHub 链接提供，后台正在补存到对象存储">结果补存中</div>
               </td>
               <td class="px-3 py-3 tabular-nums">
                 <div>实收：<b>{{ t.actual_rh ?? '-' }}</b></div>

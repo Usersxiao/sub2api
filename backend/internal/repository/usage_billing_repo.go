@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -513,12 +514,21 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 	}
 
 	if cmd.BalanceCost > 0 {
-		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+		// Model spend is billed in AI points when points billing is on.
+		_, inPoints, err := service.DebitModelUsagePointsTx(ctx, tx, cmd.UserID, cmd.BalanceCost,
+			fmt.Sprintf("model:%d:%s", cmd.APIKeyID, cmd.RequestID),
+			service.ModelUsagePointsNote(cmd.Model, cmd.InputTokens, cmd.OutputTokens, cmd.ImageCount))
 		if err != nil {
 			return err
 		}
-		result.NewBalance = &newBalance
-		result.BalanceOverdrafted = !sufficient
+		if !inPoints {
+			newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+			if err != nil {
+				return err
+			}
+			result.NewBalance = &newBalance
+			result.BalanceOverdrafted = !sufficient
+		}
 	}
 
 	// Key 已不存在时跳过其自身的额度/限速计数，其余结算项不受影响。

@@ -117,6 +117,11 @@ func (f *fakeRH) RoundTrip(r *http.Request) (*http.Response, error) {
 		return reply(0, "ok", f.status[body.TaskID])
 	case "/task/openapi/outputs":
 		if o, ok := f.outputs[body.TaskID]; ok {
+			if f.status[body.TaskID] == "FAILED" {
+				// Real RunningHub answers a failed task with code 805 and still
+				// carries failedReason (and any charge) in data.
+				return reply(805, "APIKEY_TASK_STATUS_ERROR", json.RawMessage(o))
+			}
 			return reply(0, "ok", json.RawMessage(o))
 		}
 		return reply(804, "RUNNING", nil)
@@ -156,6 +161,8 @@ var rhMigrationFiles = []string{
 	"247_runninghub_workflow_category.sql",
 	"275_runninghub_p0_billing_and_security.sql",
 	"276_runninghub_p1_platform.sql",
+	"277_runninghub_failure_reason_and_pending_mirror.sql",
+	"278_model_usage_points.sql",
 }
 
 func newRHEnv(t *testing.T) *rhEnv {
@@ -1413,4 +1420,162 @@ func TestRHIT_P1_FinalFailureWritesSingleRedactedOpsErrorLog(t *testing.T) {
 	require.NotContains(t, redactedBody, "pool_account_id")
 	require.NotContains(t, redactedBody, "secretpool")
 	require.Contains(t, redactedBody, `"refunded":true`)
+}
+
+// Our storage is down while RunningHub already finished and charged the pool:
+// the user is charged, gets the upstream URL, and the mirror completes later.
+func TestRHIT_StorageOutageChargesAndMirrorsLater(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	e.account("c1", RunningHubTierConsumer, 5)
+	e.workflow("app1", 50, rhTestNodes)
+
+	var s3Mu sync.Mutex
+	s3Down := true
+	s3Objects := map[string][]byte{}
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s3Mu.Lock()
+		defer s3Mu.Unlock()
+		if s3Down {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Method == http.MethodPut {
+			b, _ := io.ReadAll(r.Body)
+			s3Objects[r.URL.Path] = b
+			w.Header().Set("ETag", `"etag-1"`)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+	s3Store, err := NewS3RunningHubOutputStorage(config.EditingTemplateS3Config{
+		Endpoint: s3Srv.URL, Region: "us-east-1", Bucket: "ad-templates",
+		AccessKeyID: "minioadmin", SecretAccessKey: "minioadmin", ForcePathStyle: true,
+	})
+	require.NoError(t, err)
+	e.s.outputStorage = s3Store
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(task.ID), "SUCCESS",
+		`[{"fileUrl":"https://rh-images-tos.xiaoyaoyou.com/res.png","fileType":"png","settleMode":"POINT","chargedPoint":"9.69"}]`)
+	for i := 0; i <= rhOutputsEmptyRetry; i++ {
+		_, _ = e.s.Query(e.ctx, 1, task.ID)
+		e.advanceClock(11 * time.Second)
+	}
+	got, err := e.s.Query(e.ctx, 1, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusSucceeded, got.Status, "a finished upstream result is delivered despite our storage outage")
+	require.InDelta(t, 9.69, *got.ActualRH, 1e-6, "the user pays what RunningHub charged")
+	require.True(t, got.MirrorPending)
+	require.Len(t, got.Outputs, 1)
+	require.NotEmpty(t, got.Outputs[0].DownloadURL)
+	require.InDelta(t, 500-9.69, e.credits(1), 1e-6)
+	link, err := e.s.PresignTaskOutput(e.ctx, 1, task.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, "https://rh-images-tos.xiaoyaoyou.com/res.png", link)
+
+	// Still down: the background attempt backs off instead of giving up.
+	e.advanceClock(2 * time.Minute)
+	e.s.remirrorPendingOutputs(e.ctx)
+	got, _ = e.s.Query(e.ctx, 1, task.ID)
+	require.True(t, got.MirrorPending)
+
+	s3Mu.Lock()
+	s3Down = false
+	s3Mu.Unlock()
+	e.advanceClock(5 * time.Minute)
+	e.s.remirrorPendingOutputs(e.ctx)
+	got, err = e.s.Query(e.ctx, 1, task.ID)
+	require.NoError(t, err)
+	require.False(t, got.MirrorPending)
+	require.Empty(t, got.Outputs[0].URL, "upstream URL is dropped once mirrored")
+	require.Contains(t, got.Outputs[0].ObjectKey, task.ID+"/0.png")
+	require.InDelta(t, 500-9.69, e.credits(1), 1e-6, "mirroring later never charges again")
+}
+
+// RunningHub reports a failed task with code 805; its ComfyUI exception must
+// reach the task as a short reason, without tracebacks or file paths.
+func TestRHIT_UpstreamFailureReasonIsKept(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 500)
+	e.account("c1", RunningHubTierConsumer, 5)
+	e.workflow("app1", 50, rhTestNodes)
+
+	task, err := e.s.Submit(e.ctx, 1, "app1", RunningHubSubmitRequest{})
+	require.NoError(t, err)
+	e.rh.finish(e.upstreamID(task.ID), "FAILED",
+		`{"failedReason":{"exception_message":"width/height 必须按 32 对齐，实际为 768x432","node_name":"RHMiniMaxH3FL2VATarget","exception_type":"/workspace/ComfyUI/custom_nodes/x.H3ContractError","traceback":"[\"File /workspace/ComfyUI/execution.py\"]"}}`)
+	got, err := e.s.Query(e.ctx, 1, task.ID)
+	require.NoError(t, err)
+	require.Equal(t, rhStatusFailed, got.Status)
+	require.Equal(t, "节点 RHMiniMaxH3FL2VATarget：width/height 必须按 32 对齐，实际为 768x432", got.FailureReason)
+	require.NotContains(t, got.FailureReason, "/workspace")
+	require.Zero(t, *got.ActualRH)
+	require.InDelta(t, 500, e.credits(1), 1e-6)
+
+	var upMsg string
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT COALESCE(upstream_error_message, '') FROM ops_error_logs WHERE request_id = $1`, task.ID).Scan(&upMsg))
+	require.Contains(t, upMsg, "768x432", "admins see the real reason in the error log")
+}
+
+// Text and image model calls settle in points: USD cost x 7.2 x 80 per yuan,
+// lots consumed oldest first, overdraft becomes debt and blocks admission.
+func TestRHIT_ModelUsageBilledInPoints(t *testing.T) {
+	e := newRHEnv(t)
+	e.user(1, 100)
+	debit := func(costUSD float64, reqID string) (float64, bool) {
+		tx, err := e.db.BeginTx(e.ctx, nil)
+		require.NoError(t, err)
+		pts, inPoints, err := DebitModelUsagePointsTx(e.ctx, tx, 1, costUSD, reqID, ModelUsagePointsNote("deepseek-flash", 1200, 300, 0))
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		return pts, inPoints
+	}
+
+	// Off: the caller keeps debiting USD balance.
+	_, inPoints := debit(0.01, "model:1:off")
+	require.False(t, inPoints)
+	require.InDelta(t, 100, e.credits(1), 1e-6)
+
+	st, err := e.s.GetSettings(e.ctx)
+	require.NoError(t, err)
+	st.ModelPointsEnabled = true
+	_, err = e.s.UpdateSettings(e.ctx, st)
+	require.NoError(t, err)
+	st, err = e.s.GetSettings(e.ctx)
+	require.NoError(t, err)
+	require.Equal(t, 80.0, st.ModelPointsPerCNY)
+	require.Equal(t, 7.2, st.ModelUSDToCNY)
+
+	// ¥0.0125 of DeepSeek = 1 point.
+	pts, inPoints := debit(0.0125/7.2, "model:1:a")
+	require.True(t, inPoints)
+	require.Equal(t, 1.0, pts)
+	require.InDelta(t, 99, e.credits(1), 1e-6)
+	// Replayed settlement is not charged twice.
+	debit(0.0125/7.2, "model:1:a")
+	require.InDelta(t, 99, e.credits(1), 1e-6)
+
+	var op, note string
+	var amount float64
+	require.NoError(t, e.db.QueryRowContext(e.ctx,
+		`SELECT op, amount, note FROM runninghub_credit_ledger WHERE request_id = 'model:1:a'`).Scan(&op, &amount, &note))
+	require.Equal(t, RHLedgerOpModel, op)
+	require.Equal(t, -1.0, amount)
+	require.Contains(t, note, "deepseek-flash")
+
+	enabled, has, err := e.s.ModelPointsAdmission(e.ctx, 1)
+	require.NoError(t, err)
+	require.True(t, enabled)
+	require.True(t, has)
+
+	// A large image batch overdraws: the rest becomes debt and admission closes.
+	pts, _ = debit(150/(7.2*80), "model:1:b")
+	require.Equal(t, 150.0, pts)
+	require.InDelta(t, -51, e.credits(1), 1e-6)
+	_, has, err = e.s.ModelPointsAdmission(e.ctx, 1)
+	require.NoError(t, err)
+	require.False(t, has, "users in debt cannot start new model calls")
 }

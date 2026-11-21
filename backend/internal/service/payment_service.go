@@ -86,6 +86,7 @@ type CreateOrderRequest struct {
 	PlanID          int64
 	Locale          string
 	rhPackage       *RunningHubPointPackage
+	membershipQuote *MembershipQuote
 }
 
 type CreateOrderResponse struct {

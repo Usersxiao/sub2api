@@ -52,6 +52,13 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if err := s.checkCancelRateLimit(ctx, req.UserID, cfg); err != nil {
 		return nil, err
 	}
+	if plan != nil {
+		q, err := s.quotePurchasableMembership(ctx, req.UserID, plan)
+		if err != nil {
+			return nil, err
+		}
+		req.membershipQuote = q
+	}
 	user, err := s.userRepo.GetByID(ctx, req.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("get user: %w", err)
@@ -74,8 +81,8 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	limitAmount := req.Amount
 	bonusAmount := 0.0
 	if plan != nil {
-		orderAmount = plan.Price
-		limitAmount = plan.Price
+		orderAmount = req.membershipQuote.PayPrice
+		limitAmount = req.membershipQuote.PayPrice
 	} else if rhPkg != nil {
 		orderAmount = rhPkg.PriceCNY
 		limitAmount = rhPkg.PriceCNY
@@ -158,6 +165,29 @@ func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrder
 			WithMetadata(map[string]string{"min": fmt.Sprintf("%.2f", cfg.MinAmount), "max": fmt.Sprintf("%.2f", cfg.MaxAmount)})
 	}
 	return nil, nil
+}
+
+// quotePurchasableMembership refuses repeat and downgrade purchases, closes
+// the user's older pending membership orders, and prices the order against
+// the rung the user holds afterwards.
+func (s *PaymentService) quotePurchasableMembership(ctx context.Context, userID int64, plan *dbent.SubscriptionPlan) (*MembershipQuote, error) {
+	q, err := s.QuoteMembership(ctx, userID, plan)
+	if err != nil {
+		return nil, err
+	}
+	if !q.Purchasable() {
+		return nil, membershipQuoteError(q)
+	}
+	s.cancelSupersededMembershipOrders(ctx, userID)
+	// A superseded order the gateway had already collected is fulfilled by
+	// the cancel above and may have moved the user to another rung.
+	if q, err = s.QuoteMembership(ctx, userID, plan); err != nil {
+		return nil, err
+	}
+	if !q.Purchasable() {
+		return nil, membershipQuoteError(q)
+	}
+	return q, nil
 }
 
 func (s *PaymentService) validateRHPointsOrder(ctx context.Context, req CreateOrderRequest) (*RunningHubPointPackage, error) {
@@ -265,20 +295,15 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		if providerSnapshot == nil {
 			providerSnapshot = map[string]any{"schema_version": 2}
 		}
-		subPts := SubscriptionPlanIncludedPoints(plan)
-		subDays := psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit)
 		providerSnapshot["rh_package_id"] = plan.ID
 		providerSnapshot["rh_package_name"] = plan.Name
-		providerSnapshot["rh_points"] = subPts
-		providerSnapshot["rh_bonus_points"] = float64(0)
-		providerSnapshot["rh_total_points"] = subPts
-		providerSnapshot["rh_validity_days"] = subDays
+		applyMembershipQuoteToSnapshot(providerSnapshot, req.membershipQuote)
 	}
 	if providerSnapshot != nil {
 		b.SetProviderSnapshot(providerSnapshot)
 	}
 	if plan != nil {
-		b.SetPlanID(plan.ID).SetSubscriptionGroupID(plan.GroupID).SetSubscriptionDays(psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit))
+		b.SetPlanID(plan.ID).SetSubscriptionGroupID(plan.GroupID).SetSubscriptionDays(req.membershipQuote.ValidityDays)
 	} else if rhPkg != nil {
 		b.SetPlanID(rhPkg.ID).SetSubscriptionDays(rhPkg.ValidityDays)
 	}
@@ -488,6 +513,9 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 			WithMetadata(map[string]string{"provider": sel.ProviderKey, "instance_id": sel.InstanceID})
 	}
 	subject := s.buildPaymentSubject(plan, limitAmount, cfg, sel)
+	if q := req.membershipQuote; q != nil && q.Mode == MembershipModeUpgrade {
+		subject += "（升级补差）"
+	}
 	if rhPkg != nil {
 		subject = applyPaymentProductNameAffix("AI 应用积分包 "+rhPkg.Name, cfg)
 	}

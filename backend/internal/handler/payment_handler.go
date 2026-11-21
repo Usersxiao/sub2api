@@ -72,19 +72,29 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 		IncludedPoints     float64  `json:"included_points"`
 		ForSale            bool     `json:"for_sale"`
 		SortOrder          int      `json:"sort_order"`
+		*membershipPlanQuote
 	}
 	groupInfo := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	var quotes map[int64]*service.MembershipQuote
+	if subject, ok := middleware2.GetAuthSubjectFromContext(c); ok {
+		quotes, err = h.paymentService.QuoteMemberships(c.Request.Context(), subject.UserID, plans)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
 	result := make([]planWithPlatform, 0, len(plans))
 	for _, p := range plans {
 		gi := groupInfo[p.GroupID]
 		result = append(result, planWithPlatform{
-			ID: int64(p.ID), GroupID: p.GroupID,
+			membershipPlanQuote: newMembershipPlanQuote(quotes[p.ID]),
+			ID:                  int64(p.ID), GroupID: p.GroupID,
 			GroupPlatform: gi.Platform, GroupName: gi.I18n.LocalizeName(c.GetHeader("Accept-Language"), gi.Name),
 			RateMultiplier: gi.RateMultiplier, PeakRateEnabled: gi.PeakRateEnabled,
 			PeakStart: gi.PeakStart, PeakEnd: gi.PeakEnd, PeakRateMultiplier: gi.PeakRateMultiplier,
 			Name: p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
-			Currency:       p.Currency,
-			ValidityDays:   p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: p.Features,
+			Currency:     p.Currency,
+			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: p.Features,
 			ProductName:    p.ProductName,
 			IncludedPoints: service.SubscriptionPlanIncludedPoints(p),
 			ForSale:        p.ForSale, SortOrder: p.SortOrder,
@@ -137,8 +147,8 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 			WeeklyLimitUSD: gi.WeeklyLimitUSD, MonthlyLimitUSD: gi.MonthlyLimitUSD,
 			ModelScopes: gi.ModelScopes,
 			Name:        p.Name, Description: p.Description, Price: p.Price, OriginalPrice: p.OriginalPrice,
-			Currency:       p.Currency,
-			ValidityDays:   p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: parseFeatures(p.Features),
+			Currency:     p.Currency,
+			ValidityDays: p.ValidityDays, ValidityUnit: p.ValidityUnit, Features: parseFeatures(p.Features),
 			ProductName:    p.ProductName,
 			IncludedPoints: service.SubscriptionPlanIncludedPoints(p),
 		})
@@ -207,6 +217,32 @@ type checkoutPlan struct {
 	Features           []string `json:"features"`
 	ProductName        string   `json:"product_name"`
 	IncludedPoints     float64  `json:"included_points"`
+}
+
+// membershipPlanQuote tells the buyer what this plan costs them right now:
+// purchase_mode is new, upgrade (pay the difference, keep the expiry),
+// current (already held) or downgrade (not sold while a higher tier is active).
+type membershipPlanQuote struct {
+	PurchaseMode     string     `json:"purchase_mode"`
+	PayPrice         float64    `json:"pay_price"`
+	GrantPoints      float64    `json:"grant_points"`
+	CurrentPlanName  string     `json:"current_plan_name,omitempty"`
+	CurrentExpiresAt *time.Time `json:"current_expires_at,omitempty"`
+}
+
+func newMembershipPlanQuote(q *service.MembershipQuote) *membershipPlanQuote {
+	if q == nil {
+		return nil
+	}
+	out := &membershipPlanQuote{PurchaseMode: q.Mode, PayPrice: q.PayPrice, GrantPoints: q.GrantPoints}
+	if q.From != nil && q.From.Sub != nil {
+		exp := q.From.Sub.ExpiresAt
+		out.CurrentExpiresAt = &exp
+		if q.From.Plan != nil {
+			out.CurrentPlanName = q.From.Plan.Name
+		}
+	}
+	return out
 }
 
 // parseFeatures splits a newline-separated features string into a string slice.

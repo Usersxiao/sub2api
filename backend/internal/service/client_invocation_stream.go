@@ -92,7 +92,7 @@ func (s *ClientInvocationChatStream) Write(raw []byte) (int, error) {
 	}
 	s.totalBytes += len(raw)
 	if s.totalBytes > 64*ClientInvocationMaxBytes {
-		s.err = ErrClientInvocationResponse
+		s.err = clientResponseRule("stream:95")
 		return 0, s.err
 	}
 	n := len(raw)
@@ -100,14 +100,14 @@ func (s *ClientInvocationChatStream) Write(raw []byte) (int, error) {
 		end := bytes.IndexByte(raw, '\n')
 		if end < 0 {
 			if len(s.pending)+len(raw) > ClientInvocationMaxBytes {
-				s.err = ErrClientInvocationResponse
+				s.err = clientResponseRule("stream:103")
 			} else {
 				s.pending = append(s.pending, raw...)
 			}
 			break
 		}
 		if len(s.pending)+end > ClientInvocationMaxBytes {
-			s.err = ErrClientInvocationResponse
+			s.err = clientResponseRule("stream:110")
 			break
 		}
 		s.pending = append(s.pending, raw[:end]...)
@@ -138,18 +138,18 @@ func (s *ClientInvocationChatStream) line(line []byte) error {
 	}
 	field, value, found := bytes.Cut(line, []byte{':'})
 	if !found {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:141")
 	}
 	if !bytes.Equal(field, []byte("data")) {
 		// SSE event/id/retry controls do not become application events.
 		if bytes.Equal(field, []byte("event")) || bytes.Equal(field, []byte("id")) || bytes.Equal(field, []byte("retry")) {
 			return nil
 		}
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:148")
 	}
 	value = bytes.TrimPrefix(value, []byte{' '})
 	if s.data.Len()+len(value)+1 > ClientInvocationMaxBytes {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:152")
 	}
 	s.data.Write(value)
 	s.data.WriteByte('\n')
@@ -159,42 +159,42 @@ func (s *ClientInvocationChatStream) line(line []byte) error {
 func (s *ClientInvocationChatStream) event(raw []byte) error {
 	s.events++
 	if s.done || s.events > 65536 || !utf8.Valid(raw) {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:162")
 	}
 	if bytes.Equal(raw, []byte("[DONE]")) {
 		if s.finish == "" || len(s.usage) == 0 {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:166")
 		}
 		s.done = true
 		return nil
 	}
 	if !validClientInvocationJSON(raw) {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:172")
 	}
 	fields, err := readClientObject(raw)
 	if err != nil || fields["error"] != nil {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:176")
 	}
 	if usage := fields["usage"]; len(usage) > 0 && !bytes.Equal(bytes.TrimSpace(usage), []byte("null")) {
 		if len(s.usage) != 0 {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:180")
 		}
 		parsed, err := parseClientChatCompletionsUsage(usage)
 		if err != nil || parsed.InputTokens > 9007199254740991 || parsed.OutputTokens > 9007199254740991 ||
 			(parsed.TotalTokens != 0 && parsed.TotalTokens != parsed.InputTokens+parsed.OutputTokens) {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:185")
 		}
 		s.usage = bytes.Clone(usage)
 	}
 	var choices []json.RawMessage
 	if readClientArray(fields["choices"], &choices) != nil || len(choices) > 1 {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:191")
 	}
 	if len(choices) == 0 {
 		return nil
 	}
 	if s.finish != "" {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:197")
 	}
 	choice, err := readClientObject(choices[0])
 	if err != nil {
@@ -203,13 +203,13 @@ func (s *ClientInvocationChatStream) event(raw []byte) error {
 	if index := choice["index"]; index != nil {
 		n, err := readClientInteger(index)
 		if err != nil || n != 0 {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:206")
 		}
 	}
 	if finish := choice["finish_reason"]; len(finish) > 0 && !bytes.Equal(bytes.TrimSpace(finish), []byte("null")) {
 		var reason string
 		if s.finish != "" || readClientString(finish, &reason) != nil || !clientContains([]string{"stop", "length", "content_filter", "tool_calls"}, reason) {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:212")
 		}
 		s.finish = reason
 	}
@@ -218,7 +218,7 @@ func (s *ClientInvocationChatStream) event(raw []byte) error {
 		return err
 	}
 	if value := delta["function_call"]; len(value) > 0 && !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:221")
 	}
 	if value := delta["tool_calls"]; len(value) > 0 && !bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 		if err := s.appendTools(value); err != nil {
@@ -228,13 +228,13 @@ func (s *ClientInvocationChatStream) event(raw []byte) error {
 	if role := delta["role"]; role != nil {
 		var value string
 		if readClientString(role, &value) != nil || value != "assistant" {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:231")
 		}
 	}
 	if content := delta["content"]; len(content) > 0 && !bytes.Equal(bytes.TrimSpace(content), []byte("null")) {
 		var value string
 		if readClientString(content, &value) != nil || s.text.Len()+len(value) > ClientInvocationMaxBytes {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:237")
 		}
 		if value != "" {
 			s.text.WriteString(value)
@@ -246,7 +246,7 @@ func (s *ClientInvocationChatStream) event(raw []byte) error {
 	if reasoning := delta["reasoning_content"]; len(reasoning) > 0 && !bytes.Equal(bytes.TrimSpace(reasoning), []byte("null")) {
 		var value string
 		if readClientString(reasoning, &value) != nil || s.reasoning.Len()+len(value) > ClientInvocationMaxBytes {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:249")
 		}
 		if value != "" {
 			s.reasoning.WriteString(value)
@@ -261,7 +261,7 @@ func (s *ClientInvocationChatStream) event(raw []byte) error {
 func (s *ClientInvocationChatStream) Complete() ([]byte, error) {
 	if s == nil || s.err != nil || !s.done || s.finish == "" || len(s.usage) == 0 ||
 		len(bytes.TrimSpace(s.pending)) != 0 || s.data.Len() != 0 {
-		return nil, ErrClientInvocationResponse
+		return nil, clientResponseRule("stream:264")
 	}
 	message := map[string]any{"role": "assistant", "content": s.text.String()}
 	if s.reasoning.Len() > 0 {
@@ -269,13 +269,13 @@ func (s *ClientInvocationChatStream) Complete() ([]byte, error) {
 	}
 	if len(s.tools) > 0 {
 		if s.finish != "tool_calls" && s.finish != "length" && s.finish != "content_filter" {
-			return nil, ErrClientInvocationResponse
+			return nil, clientResponseRule("stream:272")
 		}
 		if s.finish == "tool_calls" {
 			message["tool_calls"] = s.tools
 		}
 	} else if s.finish == "tool_calls" {
-		return nil, ErrClientInvocationResponse
+		return nil, clientResponseRule("stream:278")
 	}
 	return json.Marshal(map[string]any{
 		"choices": []map[string]any{{"finish_reason": s.finish, "message": message}},
@@ -300,12 +300,12 @@ const clientStreamToolSlots = 32
 func (s *ClientInvocationChatStream) appendTools(raw json.RawMessage) error {
 	var deltas []map[string]json.RawMessage
 	if json.Unmarshal(raw, &deltas) != nil || len(deltas) > clientStreamToolSlots {
-		return ErrClientInvocationResponse
+		return clientResponseRule("stream:303")
 	}
 	for _, delta := range deltas {
 		index, err := readClientInteger(delta["index"])
 		if err != nil || index < 0 || index >= clientStreamToolSlots || index > int64(len(s.tools)) {
-			return ErrClientInvocationResponse
+			return clientResponseRule("stream:308")
 		}
 		if index == int64(len(s.tools)) {
 			s.tools = append(s.tools, clientInvocationStreamTool{})
@@ -316,11 +316,11 @@ func (s *ClientInvocationChatStream) appendTools(raw json.RawMessage) error {
 			case "index":
 			case "id":
 				if tool.ID != "" || readClientString(raw, &tool.ID) != nil || !clientIdentifier.MatchString(tool.ID) {
-					return ErrClientInvocationResponse
+					return clientResponseRule("stream:319")
 				}
 			case "type":
 				if tool.Type != "" || readClientString(raw, &tool.Type) != nil || tool.Type != "function" {
-					return ErrClientInvocationResponse
+					return clientResponseRule("stream:323")
 				}
 			case "function":
 				fields, err := readClientObject(raw)
@@ -330,25 +330,25 @@ func (s *ClientInvocationChatStream) appendTools(raw json.RawMessage) error {
 				for key, value := range fields {
 					var fragment string
 					if readClientString(value, &fragment) != nil {
-						return ErrClientInvocationResponse
+						return clientResponseRule("stream:333")
 					}
 					switch key {
 					case "name":
 						if tool.Function.Name != "" || len(fragment) > 200 {
-							return ErrClientInvocationResponse
+							return clientResponseRule("stream:338")
 						}
 						tool.Function.Name = fragment
 					case "arguments":
 						if len(tool.Function.Arguments)+len(fragment) > 524800 {
-							return ErrClientInvocationResponse
+							return clientResponseRule("stream:343")
 						}
 						tool.Function.Arguments += fragment
 					default:
-						return ErrClientInvocationResponse
+						return clientResponseRule("stream:347")
 					}
 				}
 			default:
-				return ErrClientInvocationResponse
+				return clientResponseRule("stream:351")
 			}
 		}
 	}

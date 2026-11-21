@@ -110,6 +110,7 @@ type BillingCacheService struct {
 	cfg                   *config.Config
 	circuitBreaker        *billingCircuitBreaker
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	modelPoints           ModelPointsGate
 
 	cacheWriteChan     chan cacheWriteTask
 	cacheWriteWg       sync.WaitGroup
@@ -831,6 +832,9 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 	if user == nil || amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
 		return nil, nil
 	}
+	if s.modelPointsBilling(ctx) && (group == nil || !group.IsSubscriptionType() || subscription == nil) {
+		return nil, nil
+	}
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		return nil, nil
 	}
@@ -1052,7 +1056,32 @@ func (s *BillingCacheService) balanceBelowEligibilityThreshold(balance float64) 
 }
 
 // checkBalanceEligibility 检查余额模式资格
+// SetModelPointsGate routes balance-mode admission to the AI-points balance
+// whenever model points billing is enabled.
+func (s *BillingCacheService) SetModelPointsGate(g ModelPointsGate) {
+	s.modelPoints = g
+}
+
+// modelPointsBilling reports whether model spend is billed in points, in which
+// case USD-balance reservations do not apply.
+func (s *BillingCacheService) modelPointsBilling(ctx context.Context) bool {
+	return s.modelPoints != nil && s.modelPoints.ModelPointsEnabled(ctx)
+}
+
 func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, userID int64) error {
+	if s.modelPoints != nil {
+		enabled, hasPoints, err := s.modelPoints.ModelPointsAdmission(ctx, userID)
+		if err != nil {
+			logger.LegacyPrintf("service.billing_cache", "ALERT: model points check failed for user %d: %v", userID, err)
+			return ErrBillingServiceUnavailable.WithCause(err)
+		}
+		if enabled {
+			if !hasPoints {
+				return ErrInsufficientPoints
+			}
+			return nil
+		}
+	}
 	balance, err := s.GetUserBalance(ctx, userID)
 	if err != nil {
 		if s.circuitBreaker != nil {

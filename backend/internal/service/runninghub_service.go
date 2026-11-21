@@ -64,6 +64,10 @@ type RunningHubSettings struct {
 	FeatureEnabled            bool    `json:"feature_enabled"`
 	FeatureGroupIDs           []int64 `json:"feature_group_ids"`
 	WebhookBaseURL            string  `json:"webhook_base_url"`
+	// Platform model calls billed in points: points = USD cost x ModelUSDToCNY x ModelPointsPerCNY.
+	ModelPointsEnabled bool    `json:"model_points_enabled"`
+	ModelPointsPerCNY  float64 `json:"model_points_per_cny"`
+	ModelUSDToCNY      float64 `json:"model_usd_to_cny"`
 }
 
 func defaultRunningHubSettings() RunningHubSettings {
@@ -79,6 +83,9 @@ func defaultRunningHubSettings() RunningHubSettings {
 		FeatureEnabled:            true,
 		FeatureGroupIDs:           []int64{},
 		WebhookBaseURL:            strings.TrimRight(strings.TrimSpace(os.Getenv("RUNNINGHUB_WEBHOOK_BASE_URL")), "/"),
+		ModelPointsEnabled:        false,
+		ModelPointsPerCNY:         defaultModelPointsPerCNY,
+		ModelUSDToCNY:             defaultModelUSDToCNY,
 	}
 }
 
@@ -111,6 +118,8 @@ type rhMetricsCounters struct {
 }
 
 type RunningHubService struct {
+	modelPointsRate modelPointsRateCache
+
 	db         *sql.DB
 	baseURL    string
 	mediaDir   string
@@ -248,10 +257,14 @@ func (s *RunningHubService) notifyDispatcher() {
 
 // ProvideRunningHubService builds the service, migrates plaintext keys to encrypted
 // storage, bootstraps env accounts, expires overdue lots and starts background workers.
-func ProvideRunningHubService(db *sql.DB, cfg *config.Config, opsRepo OpsRepository) *RunningHubService {
+func ProvideRunningHubService(db *sql.DB, cfg *config.Config, opsRepo OpsRepository, billingCache *BillingCacheService) *RunningHubService {
 	s := NewRunningHubService(db)
 	s.SetConfig(cfg)
 	s.SetOpsRepository(opsRepo)
+	if billingCache != nil {
+		billingCache.SetModelPointsGate(s)
+	}
+	SetDefaultModelPointsGate(s)
 	if db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		_ = s.MigrateAccountKeys(ctx)
@@ -393,7 +406,8 @@ func (s *RunningHubService) GetSettings(ctx context.Context) (RunningHubSettings
 		        COALESCE(daily_platform_limit, 0), COALESCE(default_user_daily_limit, 0),
 		        COALESCE(low_account_points_threshold, 500),
 		        COALESCE(feature_enabled, true), COALESCE(feature_group_ids, '[]'::jsonb),
-		        COALESCE(webhook_base_url, '')
+		        COALESCE(webhook_base_url, ''),
+		        COALESCE(model_points_enabled, false), COALESCE(model_points_per_cny, 80), COALESCE(model_usd_to_cny, 7.2)
 		 FROM runninghub_settings WHERE id=1`).
 		Scan(
 			&st.ConsumerEnabled,
@@ -407,6 +421,9 @@ func (s *RunningHubService) GetSettings(ctx context.Context) (RunningHubSettings
 			&st.FeatureEnabled,
 			&groupRaw,
 			&webhookURL,
+			&st.ModelPointsEnabled,
+			&st.ModelPointsPerCNY,
+			&st.ModelUSDToCNY,
 		)
 	if errors.Is(err, sql.ErrNoRows) {
 		return st, nil
@@ -445,15 +462,22 @@ func (s *RunningHubService) UpdateSettings(ctx context.Context, st RunningHubSet
 	if st.FeatureGroupIDs == nil {
 		st.FeatureGroupIDs = []int64{}
 	}
+	if st.ModelPointsPerCNY <= 0 {
+		st.ModelPointsPerCNY = defaultModelPointsPerCNY
+	}
+	if st.ModelUSDToCNY <= 0 {
+		st.ModelUSDToCNY = defaultModelUSDToCNY
+	}
 	groupRaw, _ := json.Marshal(st.FeatureGroupIDs)
 	st.WebhookBaseURL = strings.TrimRight(strings.TrimSpace(st.WebhookBaseURL), "/")
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO runninghub_settings(
 		     id, consumer_enabled, enterprise_enabled, yuan_to_coin,
 		     point_cost_cny, point_markup, daily_platform_limit, default_user_daily_limit,
-		     low_account_points_threshold, feature_enabled, feature_group_ids, webhook_base_url, updated_at
+		     low_account_points_threshold, feature_enabled, feature_group_ids, webhook_base_url,
+		     model_points_enabled, model_points_per_cny, model_usd_to_cny, updated_at
 		 )
-		 VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, NOW())
+		 VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $13, $14, NOW())
 		 ON CONFLICT (id) DO UPDATE SET
 		     consumer_enabled             = EXCLUDED.consumer_enabled,
 		     enterprise_enabled           = EXCLUDED.enterprise_enabled,
@@ -466,6 +490,9 @@ func (s *RunningHubService) UpdateSettings(ctx context.Context, st RunningHubSet
 		     feature_enabled              = EXCLUDED.feature_enabled,
 		     feature_group_ids            = EXCLUDED.feature_group_ids,
 		     webhook_base_url             = EXCLUDED.webhook_base_url,
+		     model_points_enabled         = EXCLUDED.model_points_enabled,
+		     model_points_per_cny         = EXCLUDED.model_points_per_cny,
+		     model_usd_to_cny             = EXCLUDED.model_usd_to_cny,
 		     updated_at                   = NOW()`,
 		st.ConsumerEnabled,
 		st.EnterpriseEnabled,
@@ -478,6 +505,9 @@ func (s *RunningHubService) UpdateSettings(ctx context.Context, st RunningHubSet
 		st.FeatureEnabled,
 		string(groupRaw),
 		st.WebhookBaseURL,
+		st.ModelPointsEnabled,
+		st.ModelPointsPerCNY,
+		st.ModelUSDToCNY,
 	)
 	return st, err
 }

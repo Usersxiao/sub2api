@@ -32,6 +32,7 @@ const (
 type RHCreditsGranter interface {
 	GrantRH(ctx context.Context, userID int64, amount float64) (float64, error)
 	GrantRHLot(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, validityDays int, note string) (float64, int64, error)
+	GrantRHLotUntil(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, expiresAt time.Time, note string) (float64, int64, error)
 	GetPointPackage(ctx context.Context, id int64) (RunningHubPointPackage, error)
 	InspectPurchaseLotRefund(ctx context.Context, userID int64, orderID string) (origPts float64, refundablePts float64, expired bool, err error)
 	RefundPurchaseLot(ctx context.Context, userID int64, orderID string, pointsToDeduct float64, requestID string, note string) (deductedPts float64, origPts float64, err error)
@@ -345,15 +346,32 @@ func (s *RunningHubService) GrantRH(ctx context.Context, userID int64, amount fl
 
 // GrantRHLot issues a credit lot with explicit source/orderID/requestID idempotency.
 func (s *RunningHubService) GrantRHLot(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, validityDays int, note string) (float64, int64, error) {
+	if validityDays <= 0 {
+		validityDays = RunningHubCreditValidityDays
+	}
+	return s.grantRHLot(ctx, userID, source, orderID, requestID, amount, func(now time.Time) time.Time {
+		return now.Add(time.Duration(validityDays) * 24 * time.Hour)
+	}, note)
+}
+
+// GrantRHLotUntil issues a credit lot that expires at a fixed instant, used when
+// the lot must end together with an existing term (membership upgrade top-up).
+func (s *RunningHubService) GrantRHLotUntil(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, expiresAt time.Time, note string) (float64, int64, error) {
+	if expiresAt.IsZero() {
+		return 0, 0, errors.New("expiresAt is required")
+	}
+	return s.grantRHLot(ctx, userID, source, orderID, requestID, amount, func(time.Time) time.Time {
+		return expiresAt.UTC()
+	}, note)
+}
+
+func (s *RunningHubService) grantRHLot(ctx context.Context, userID int64, source, orderID, requestID string, amount float64, lotExpiry func(now time.Time) time.Time, note string) (float64, int64, error) {
 	amount = rhRound6(amount)
 	if amount <= 0 {
 		return 0, 0, errors.New("amount must be positive")
 	}
 	if s.db == nil {
 		return 0, 0, ErrRunningHubNoDB
-	}
-	if validityDays <= 0 {
-		validityDays = RunningHubCreditValidityDays
 	}
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
@@ -415,7 +433,10 @@ func (s *RunningHubService) GrantRHLot(ctx context.Context, userID int64, source
 	payDebt := math.Min(debt, amount)
 	newDebt := rhRound6(debt - payDebt)
 	lotRemaining := rhRound6(amount - payDebt)
-	expiresAt := now.Add(time.Duration(validityDays) * 24 * time.Hour)
+	expiresAt := lotExpiry(now)
+	if !expiresAt.After(now) {
+		return 0, 0, errors.New("lot expiry must be in the future")
+	}
 
 	var lotID int64
 	if err := tx.QueryRowContext(ctx,

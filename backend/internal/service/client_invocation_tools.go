@@ -300,13 +300,13 @@ func parseClientToolCalls(raw json.RawMessage, editing bool) ([]ClientInvocation
 		} `json:"function"`
 	}
 	if json.Unmarshal(raw, &wire) != nil || len(wire) == 0 || (!editing && len(wire) > clientToolCallsPerRound) {
-		return nil, ErrClientInvocationResponse
+		return nil, clientResponseRule("tools:303")
 	}
 	calls := []ClientInvocationToolCall{}
 	seen := map[string]bool{}
 	for index, item := range wire {
 		if item.Type != "function" || !clientIdentifier.MatchString(item.ID) || seen[item.ID] {
-			return nil, ErrClientInvocationResponse
+			return nil, clientResponseRule("tools:309")
 		}
 		seen[item.ID] = true
 		if editing && index == clientToolCallsPerRound-1 && len(wire) > clientToolCallsPerRound {
@@ -316,7 +316,7 @@ func parseClientToolCalls(raw json.RawMessage, editing bool) ([]ClientInvocation
 			// The calls after this one are dropped, but never with a reused identity.
 			for _, rest := range wire[index+1:] {
 				if !clientIdentifier.MatchString(rest.ID) || seen[rest.ID] {
-					return nil, ErrClientInvocationResponse
+					return nil, clientResponseRule("tools:319")
 				}
 				seen[rest.ID] = true
 			}
@@ -325,7 +325,7 @@ func parseClientToolCalls(raw json.RawMessage, editing bool) ([]ClientInvocation
 		call := ClientInvocationToolCall{CallID: item.ID, Name: item.Function.Name}
 		if !validClientInvocationJSON([]byte(item.Function.Arguments)) || json.Unmarshal([]byte(item.Function.Arguments), &call.Arguments) != nil || !validClientToolCall(call) {
 			if !editing {
-				return nil, ErrClientInvocationResponse
+				return nil, clientResponseRule("tools:328")
 			}
 			call = rejectedClientAutoCutCall(item.ID, rejectedClientCallReason(item.Function.Name, item.Function.Arguments))
 		} else if editing {

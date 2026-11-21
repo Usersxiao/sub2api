@@ -41,3 +41,27 @@ func TestRunningHubP1MigrationIsAdditiveAndDefinesPlatformTables(t *testing.T) {
 	require.NotContains(t, strings.ToUpper(sql), "DROP TABLE")
 	require.NotContains(t, strings.ToUpper(sql), "DROP INDEX")
 }
+
+func TestRunningHubFailureReasonMigrationIsAdditive(t *testing.T) {
+	content, err := FS.ReadFile("277_runninghub_failure_reason_and_pending_mirror.sql")
+	require.NoError(t, err)
+
+	sql := strings.Join(strings.Fields(string(content)), " ")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS failure_reason TEXT NOT NULL DEFAULT ''")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS mirror_pending BOOLEAN NOT NULL DEFAULT false")
+	require.NotContains(t, strings.ToUpper(sql), "DROP COLUMN")
+	require.NotContains(t, strings.ToUpper(sql), "DROP TABLE")
+}
+
+func TestModelUsagePointsMigrationKeepsExistingLedgerOps(t *testing.T) {
+	content, err := FS.ReadFile("278_model_usage_points.sql")
+	require.NoError(t, err)
+
+	sql := strings.Join(strings.Fields(string(content)), " ")
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS model_points_per_cny NUMERIC(12,4) NOT NULL DEFAULT 80")
+	for _, op := range []string{"purchase", "grant", "hold", "capture", "release", "refund", "refund_purchase", "expire", "adjust", "model"} {
+		require.Contains(t, sql, "'"+op+"'")
+	}
+	require.NotContains(t, strings.ToUpper(sql), "DROP COLUMN")
+	require.NotContains(t, strings.ToUpper(sql), "DROP TABLE")
+}

@@ -124,6 +124,23 @@
           placeholder="例如 https://api.example.com（留空则仅用 60 秒轮询）"
         />
       </label>
+
+      <label class="flex items-center gap-2 text-sm text-gray-700 sm:col-span-2 dark:text-gray-300">
+        <input v-model="form.model_points_enabled" type="checkbox" class="h-4 w-4" />
+        文本 / 图片模型按积分扣费（关闭时仍扣美元余额）
+      </label>
+
+      <label class="block text-sm text-gray-700 dark:text-gray-300">
+        模型积分：每 1 元折合积分
+        <input v-model.number="form.model_points_per_cny" type="number" min="1" step="1" class="input mt-1" />
+        <span class="mt-1 block text-xs text-gray-400">80 表示 ¥0.0125 的模型消耗扣 1 积分</span>
+      </label>
+
+      <label class="block text-sm text-gray-700 dark:text-gray-300">
+        模型计价汇率（1 美元 = ? 元）
+        <input v-model.number="form.model_usd_to_cny" type="number" min="0.01" step="0.01" class="input mt-1" />
+        <span class="mt-1 block text-xs text-gray-400">模型按美元计价，扣分 = 美元费用 × 汇率 × 每元积分</span>
+      </label>
     </div>
 
     <p v-if="!form.consumer_enabled && !form.enterprise_enabled" class="mt-3 text-xs text-amber-600 dark:text-amber-400">
@@ -150,6 +167,9 @@ const defaultSettings = (): RunningHubSettings => ({
   feature_enabled: true,
   feature_group_ids: [],
   webhook_base_url: '',
+  model_points_enabled: false,
+  model_points_per_cny: 80,
+  model_usd_to_cny: 7.2,
 })
 
 const saved = ref<RunningHubSettings>(defaultSettings())

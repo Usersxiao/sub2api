@@ -171,6 +171,9 @@ func (s *ClientInvocationExecutor) markUnknown(attempt *ClientInvocationAttempt,
 	if markErr != nil {
 		fields = append(fields, zap.String("mark_error_reason", infraerrors.Reason(markErr)))
 	}
+	if rule := clientResponseRuleOf(cause); rule != "" {
+		fields = append(fields, zap.String("response_rule", rule))
+	}
 	logger.L().Warn("client_invocation.marked_unknown", fields...)
 }
 
@@ -181,4 +184,21 @@ func invocationLogFields(attempt *ClientInvocationAttempt, extra ...zap.Field) [
 			zap.String("project_id", attempt.record.ProjectID), zap.String("route_id", attempt.record.RouteID))
 	}
 	return append(fields, extra...)
+}
+
+// clientResponseRuleError names which response check rejected a provider
+// reply (a source location, never provider content), for the unknown log.
+type clientResponseRuleError struct{ rule string }
+
+func (e clientResponseRuleError) Error() string { return ErrClientInvocationResponse.Error() + " (" + e.rule + ")" }
+func (e clientResponseRuleError) Unwrap() error { return ErrClientInvocationResponse }
+
+func clientResponseRule(rule string) error { return clientResponseRuleError{rule: rule} }
+
+func clientResponseRuleOf(err error) string {
+	var r clientResponseRuleError
+	if errors.As(err, &r) {
+		return r.rule
+	}
+	return ""
 }

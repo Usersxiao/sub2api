@@ -80,17 +80,17 @@ func (r RunningHubSubmitRequest) effectiveRateMultiplier() float64 {
 }
 
 type RunningHubEstimate struct {
-	AppID                 string  `json:"app_id"`
-	EstimatedUpstreamPts  float64 `json:"estimated_upstream_points"`
-	EstimatedPoints       float64 `json:"estimated_points"`
-	HoldPoints            float64 `json:"hold_points"`
-	RateMultiplier        float64 `json:"rate_multiplier"`
-	HoldFactor            float64 `json:"hold_factor"`
-	EstimatedSeconds      int     `json:"estimated_seconds"`
-	QueuePosition         int     `json:"queue_position"`
-	EstimatedWaitSeconds  int     `json:"estimated_wait_seconds"`
-	AvailableCredits      float64 `json:"available_credits"`
-	SufficientCredits     bool    `json:"sufficient_credits"`
+	AppID                string  `json:"app_id"`
+	EstimatedUpstreamPts float64 `json:"estimated_upstream_points"`
+	EstimatedPoints      float64 `json:"estimated_points"`
+	HoldPoints           float64 `json:"hold_points"`
+	RateMultiplier       float64 `json:"rate_multiplier"`
+	HoldFactor           float64 `json:"hold_factor"`
+	EstimatedSeconds     int     `json:"estimated_seconds"`
+	QueuePosition        int     `json:"queue_position"`
+	EstimatedWaitSeconds int     `json:"estimated_wait_seconds"`
+	AvailableCredits     float64 `json:"available_credits"`
+	SufficientCredits    bool    `json:"sufficient_credits"`
 }
 
 type RunningHubTask struct {
@@ -117,6 +117,8 @@ type RunningHubTask struct {
 	Outputs              []RunningHubOutputFile `json:"outputs,omitempty"`
 	ErrorCode            string                 `json:"error_code,omitempty"`
 	Error                string                 `json:"error,omitempty"`
+	FailureReason        string                 `json:"failure_reason,omitempty"`
+	MirrorPending        bool                   `json:"mirror_pending,omitempty"`
 	AccountID            *int64                 `json:"account_id,omitempty"`
 	AccountName          string                 `json:"account_name,omitempty"`
 	CreatedAt            time.Time              `json:"created_at"`
@@ -946,6 +948,7 @@ const rhTaskSelect = `SELECT t.id, t.user_id, t.group_id, t.app_id, t.status,
        t.inputs_json, t.outputs_json, COALESCE(t.error_message, ''),
        t.created_at, t.started_at, t.settled_at,
        t.upstream_task_id, COALESCE(t.retry_count, 0), t.next_attempt_at,
+       COALESCE(t.failure_reason, ''), COALESCE(t.mirror_pending, false),
        a.id, COALESCE(a.name, ''), a.api_key_enc, COALESCE(a.api_key, ''), COALESCE(w.name, '')
   FROM runninghub_tasks t
   LEFT JOIN runninghub_accounts a ON a.id = t.account_id
@@ -970,6 +973,7 @@ func (s *RunningHubService) scanRHTask(row interface{ Scan(...any) error }) (Run
 		&inputsRaw, &outputsRaw, &t.Error,
 		&t.CreatedAt, &startedAt, &settledAt,
 		&t.upstreamTaskID, &t.retryCount, &nextAttempt,
+		&t.FailureReason, &t.MirrorPending,
 		&accID, &t.AccountName, &keyEnc, &legacyKey, &t.WorkflowName,
 	)
 	if err != nil {
@@ -1023,6 +1027,9 @@ func (s *RunningHubService) scanRHTask(row interface{ Scan(...any) error }) (Run
 			t.Outputs[i].Index = i
 			if t.Outputs[i].ObjectKey != "" {
 				t.Outputs[i].URL = ""
+				t.Outputs[i].DownloadURL = fmt.Sprintf("/api/v1/rh/v1/tasks/%s/outputs/%d", t.ID, i)
+			} else if t.Outputs[i].URL != "" {
+				// Mirror pending: the download endpoint redirects to the upstream URL.
 				t.Outputs[i].DownloadURL = fmt.Sprintf("/api/v1/rh/v1/tasks/%s/outputs/%d", t.ID, i)
 			}
 		}
@@ -1347,7 +1354,17 @@ func (s *RunningHubService) advance(ctx context.Context, t *RunningHubTask) erro
 						t.ID, nextAt, now)
 					return merr
 				}
-				// Mirror permanently failed after retries: platform internal error -> do NOT charge user!
+				// Our storage is down but the result exists upstream and the pool
+				// was charged: deliver the RunningHub URLs, charge normally, and
+				// keep mirroring in the background.
+				if errors.Is(merr, errRHOutputStore) && s.rhOutputsDeliverable(out.Files) {
+					if err := s.settle(ctx, t, rhStatusSucceeded, charge, pts, out, "", "", ""); err != nil {
+						return err
+					}
+					s.markOutputsMirrorPending(ctx, t.ID, merr)
+					return nil
+				}
+				// The result itself could not be fetched: nothing to deliver, refund.
 				zero := 0.0
 				return s.settle(ctx, t, rhStatusFailed, &zero, pts, rhOutputs{},
 					"生成结果保存失败，本次未扣取积分，请稍后重试", "output_mirror_failed", merr.Error())
@@ -1363,16 +1380,28 @@ func (s *RunningHubService) advance(ctx context.Context, t *RunningHubTask) erro
 		outEnv, oerr := s.upstreamPost(ctx, "/task/openapi/outputs", t.apiKey, map[string]any{
 			"apiKey": t.apiKey, "taskId": t.upstreamTaskID,
 		})
+		// For failed tasks RunningHub answers /outputs with a non-zero code
+		// (805) whose data still carries failedReason.
+		upstreamReason = rhFailedReasonFromData(outEnv.Data)
+		var ue805 *RunningHubUpstreamError
+		if oerr != nil && errors.As(oerr, &ue805) && len(outEnv.Data) > 0 {
+			// Any charge reported with the failure is honoured as well.
+			out = parseRHOutputs(outEnv.Data)
+		}
 		if oerr != nil {
-			var ue *RunningHubUpstreamError
-			if errors.As(oerr, &ue) {
-				upstreamReason = ue.Msg
-			} else {
-				upstreamReason = oerr.Error()
+			if upstreamReason == "" {
+				var ue *RunningHubUpstreamError
+				if errors.As(oerr, &ue) {
+					upstreamReason = ue.Msg
+				} else {
+					upstreamReason = oerr.Error()
+				}
 			}
 		} else {
 			out = parseRHOutputs(outEnv.Data)
-			upstreamReason = extractRHFailedReason(outEnv.Data)
+			if upstreamReason == "" {
+				upstreamReason = extractRHFailedReason(outEnv.Data)
+			}
 		}
 		if upstreamReason == "" {
 			upstreamReason = "RunningHub task failed"
@@ -1476,6 +1505,10 @@ func (s *RunningHubService) settle(
 	if out.SettleMode != "" {
 		settleMode = out.SettleMode
 	}
+	failureReason := ""
+	if status == rhStatusFailed && errCode == "task_failed" {
+		failureReason = rhUserFailureReason(upstreamErrMsg)
+	}
 
 	now := s.nowUTC()
 	settleCtx := context.WithoutCancel(ctx)
@@ -1498,9 +1531,10 @@ func (s *RunningHubService) settle(
 		     upstream_points = $8,
 		     cost_seconds    = $9,
 		     settled_at      = $10,
-		     updated_at      = $10
+		     updated_at      = $10,
+		     failure_reason  = $12
 		 WHERE id = $11 AND settled_at IS NULL`,
-		status, actual, outsJSON, rawJSON, userErrMsg, errCode, settleMode, upstreamPts, out.CostSeconds, now, t.ID)
+		status, actual, outsJSON, rawJSON, userErrMsg, errCode, settleMode, upstreamPts, out.CostSeconds, now, t.ID, failureReason)
 	if err != nil {
 		return err
 	}
@@ -1535,10 +1569,14 @@ func (s *RunningHubService) settle(
 		if t.Outputs[i].ObjectKey != "" {
 			t.Outputs[i].URL = ""
 			t.Outputs[i].DownloadURL = fmt.Sprintf("/api/v1/rh/v1/tasks/%s/outputs/%d", t.ID, i)
+		} else if t.Outputs[i].URL != "" {
+			// Mirror pending: the download endpoint redirects to the upstream URL.
+			t.Outputs[i].DownloadURL = fmt.Sprintf("/api/v1/rh/v1/tasks/%s/outputs/%d", t.ID, i)
 		}
 	}
 	t.Error = userErrMsg
 	t.ErrorCode = errCode
+	t.FailureReason = failureReason
 	t.SettledAt = &now
 
 	if actual > 0 {
@@ -2009,4 +2047,5 @@ func (s *RunningHubService) settleOpenTasks() {
 			s.metrics.pollsSettled.Add(1)
 		}
 	}
+	s.remirrorPendingOutputs(ctx)
 }

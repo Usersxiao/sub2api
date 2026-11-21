@@ -267,3 +267,22 @@ func TestRHEstimateCoinsAndDriftHash(t *testing.T) {
 	}
 	require.Equal(t, computeRHUpstreamHash(n1), computeRHUpstreamHash(n2))
 }
+
+func TestRHFailedReasonFromData(t *testing.T) {
+	require.Equal(t, "CUDA out of memory", rhFailedReasonFromData(json.RawMessage(`{"failedReason":{"exception_message":"CUDA out of memory"}}`)))
+	require.Equal(t, "节点 N1：boom", rhFailedReasonFromData(json.RawMessage(`{"failedReason":{"exception_message":"boom","node_name":"N1"}}`)))
+	require.Equal(t, "H3ContractError", rhFailedReasonFromData(json.RawMessage(`{"failedReason":{"exception_type":"pkg/contracts/_impl.H3ContractError"}}`)))
+	require.Equal(t, "plain text", rhFailedReasonFromData(json.RawMessage(`{"failedReason":"plain text"}`)))
+	require.Empty(t, rhFailedReasonFromData(nil))
+	require.Equal(t, "load … failed", rhUserFailureReason("load  /workspace/ComfyUI/models/x.safetensors\n failed"))
+	require.Equal(t, rhFailureReasonRunes+1, len([]rune(rhUserFailureReason(strings.Repeat("长", 500)))))
+}
+
+func TestModelUsagePointsConversion(t *testing.T) {
+	require.Equal(t, 1.0, ModelUsagePoints(0.0125/7.2, 7.2, 80))
+	require.Equal(t, 0.0, ModelUsagePoints(0.000008, 7.2, 80), "sub-0.005-point calls are free")
+	require.Equal(t, 0.01, ModelUsagePoints(0.0000087, 7.2, 80), "rounds half up to 2 decimals")
+	require.Equal(t, 576.0, ModelUsagePoints(1, 7.2, 80))
+	require.Equal(t, 0.0, ModelUsagePoints(-1, 7.2, 80))
+	require.Equal(t, "图片生成：gpt-image-2 · 2 张", ModelUsagePointsNote("gpt-image-2", 0, 0, 2))
+}

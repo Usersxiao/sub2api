@@ -488,7 +488,7 @@ func (s *RunningHubService) mirrorTaskOutputs(ctx context.Context, taskID string
 		_ = reopen.Close()
 		_ = os.Remove(tmpName)
 		if putErr != nil {
-			return nil, fmt.Errorf("store output[%d]: %w", idx, putErr)
+			return nil, fmt.Errorf("store output[%d]: %w: %w", idx, errRHOutputStore, putErr)
 		}
 
 		item := RunningHubOutputFile{

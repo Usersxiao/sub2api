@@ -611,27 +611,36 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	if err != nil || g.Status != payment.EntityStatusActive {
 		return fmt.Errorf("group %d no longer exists or inactive", gid)
 	}
-	if err := s.ensurePaymentSubscriptionAssigned(ctx, o, gid, days); err != nil {
+	upgrade := membershipOrderMode(o) == MembershipModeUpgrade
+	var upgradedUntil time.Time
+	if upgrade {
+		if upgradedUntil, err = s.ensurePaymentSubscriptionUpgraded(ctx, o, gid); err != nil {
+			return err
+		}
+	} else if err := s.ensurePaymentSubscriptionAssigned(ctx, o, gid, days); err != nil {
 		return err
 	}
 	if s.rhCreditsGranter != nil {
 		subPts, planName := s.resolveSubscriptionOrderPoints(ctx, o, g)
 		if subPts > 0 {
 			orderKey := rhPaymentOrderLotKey(o)
-			note := "订阅会员赠送积分"
-			if strings.TrimSpace(planName) != "" {
-				note = "订阅会员赠送积分：" + strings.TrimSpace(planName)
+			planName = strings.TrimSpace(planName)
+			var err error
+			if upgrade {
+				// The top-up lot ends with the upgraded term, like the lot it tops up.
+				note := "会员升级补发积分"
+				if from, _ := o.ProviderSnapshot[snapMembershipFromPlanName].(string); strings.TrimSpace(from) != "" && planName != "" {
+					note = "会员升级补发积分：" + strings.TrimSpace(from) + " → " + planName
+				}
+				_, _, err = s.rhCreditsGranter.GrantRHLotUntil(ctx, o.UserID, "purchase", orderKey, "purchase:sub:"+orderKey, subPts, upgradedUntil, note)
+			} else {
+				note := "订阅会员赠送积分"
+				if planName != "" {
+					note = "订阅会员赠送积分：" + planName
+				}
+				_, _, err = s.rhCreditsGranter.GrantRHLot(ctx, o.UserID, "purchase", orderKey, "purchase:sub:"+orderKey, subPts, days, note)
 			}
-			if _, _, err := s.rhCreditsGranter.GrantRHLot(
-				ctx,
-				o.UserID,
-				"purchase",
-				orderKey,
-				"purchase:sub:"+orderKey,
-				subPts,
-				days,
-				note,
-			); err != nil {
+			if err != nil {
 				return fmt.Errorf("grant subscription rh_points lot: %w", err)
 			}
 		}
@@ -731,6 +740,7 @@ func (s *PaymentService) resolveSubscriptionOrderPoints(ctx context.Context, o *
 	}
 	var pts float64
 	var name string
+	quoted := false
 	if o.ProviderSnapshot != nil {
 		if tp := rhNumber(o.ProviderSnapshot["rh_total_points"]); tp != nil && *tp > 0 {
 			pts = *tp
@@ -738,6 +748,15 @@ func (s *PaymentService) resolveSubscriptionOrderPoints(ctx context.Context, o *
 		if nm, ok := o.ProviderSnapshot["rh_package_name"].(string); ok {
 			name = strings.TrimSpace(nm)
 		}
+		// Orders quoted by the membership ladder carry the exact grant, which
+		// is legitimately zero for an upgrade between equal-point tiers.
+		_, quoted = o.ProviderSnapshot[snapMembershipMode]
+	}
+	if quoted {
+		if name == "" && g != nil {
+			name = strings.TrimSpace(g.Name)
+		}
+		return pts, name
 	}
 	if (pts <= 0 || name == "") && o.PlanID != nil && *o.PlanID > 0 && s.configService != nil {
 		if plan, err := s.configService.GetPlan(ctx, *o.PlanID); err == nil && plan != nil {
@@ -786,6 +805,9 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 		case lookupErr != nil && !errors.Is(lookupErr, ErrSubscriptionNotFound):
 			return fmt.Errorf("check existing subscription assignment: %w", lookupErr)
 		default:
+			if err := s.checkNewMembershipPurchaseTx(txCtx, txClient, o); err != nil {
+				return err
+			}
 			if _, _, err := s.subscriptionSvc.assignOrExtendSubscription(txCtx, &AssignSubscriptionInput{
 				UserID:       o.UserID,
 				GroupID:      groupID,

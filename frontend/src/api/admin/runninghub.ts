@@ -65,6 +65,9 @@ export interface RunningHubSettings {
   feature_enabled: boolean
   feature_group_ids: number[]
   webhook_base_url: string
+  model_points_enabled: boolean
+  model_points_per_cny: number
+  model_usd_to_cny: number
 }
 
 export interface RunningHubNode {
@@ -260,6 +263,8 @@ export interface RunningHubAdminTask {
   cost_seconds?: number
   error_code?: string
   error?: string
+  failure_reason?: string
+  mirror_pending?: boolean
   account_id?: number
   account_name?: string
   created_at: string
