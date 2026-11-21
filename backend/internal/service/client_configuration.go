@@ -370,6 +370,8 @@ func (s *ClientConfigurationService) evaluate(ctx context.Context, userID int64)
 		return nil, nil, err
 	}
 	accountCache := make(map[string][]Account)
+	seenRouteIDs := make(map[string]bool)
+	seenImageModels := make(map[string]bool)
 	for _, published := range cfg.Routes {
 		eligible, err := s.routeCandidates(ctx, published, allowed, channels, accountCache)
 		if err != nil {
@@ -379,16 +381,40 @@ func (s *ClientConfigurationService) evaluate(ctx context.Context, userID int64)
 			continue
 		}
 		routes = append(routes, published.Route)
+		seenRouteIDs[published.Route.RouteID] = true
+		if published.Route.Operation == "image" && published.Route.Target.ModelID != "" {
+			seenImageModels[strings.ToLower(published.Route.Target.ModelID)] = true
+		}
 		candidates[published.Route.RouteID] = eligible
 		entitlements = append(entitlements, clientRouteEntitlement{published.Route.RouteID, eligible})
 		if published.Route.Availability.Status == "available" {
 			availableDefaults[published.Route.RouteID] = published.Route
 		}
 	}
+	discoveredImages, err := s.discoverImageRoutes(ctx, allowed, accountCache, seenRouteIDs, seenImageModels)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, entry := range discoveredImages {
+		routes = append(routes, entry.route)
+		candidates[entry.route.RouteID] = entry.candidates
+		entitlements = append(entitlements, clientRouteEntitlement{entry.route.RouteID, entry.candidates})
+		if entry.route.Availability.Status == "available" {
+			availableDefaults[entry.route.RouteID] = entry.route
+		}
+	}
 	defaults := make(map[string]string)
 	for purpose, id := range cfg.Defaults {
 		if _, ok := availableDefaults[id]; ok {
 			defaults[purpose] = id
+		}
+	}
+	if _, hasImageDefault := defaults["image"]; !hasImageDefault {
+		for _, route := range routes {
+			if route.Operation == "image" && route.Availability.Status == "available" && clientContains(route.Purposes, "image") {
+				defaults["image"] = route.RouteID
+				break
+			}
 		}
 	}
 	configVersion := clientConfigurationDigest("cfg-", cfg)

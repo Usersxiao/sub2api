@@ -301,6 +301,12 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 				return fmt.Errorf("invalid images field type")
 			}
 			for _, item := range images.Array() {
+				if item.Type == gjson.String {
+					if imageURL := strings.TrimSpace(item.String()); imageURL != "" {
+						req.InputImageURLs = append(req.InputImageURLs, imageURL)
+						continue
+					}
+				}
 				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
 					req.InputImageURLs = append(req.InputImageURLs, imageURL)
 					continue
@@ -650,6 +656,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if err != nil {
 		return nil, err
 	}
+	if parsed.IsEdits() && !parsed.Multipart {
+		forwardBody = normalizeOpenAIImagesEditsJSONImages(forwardBody)
+	}
 	// 生图是长耗时、上游侧已产生实际成本的操作：客户端中途断开不应连带取消上游请求。
 	// detachStreamUpstreamContext 在非流式时原样返回请求 context，于是客户端一断开
 	// 就把已经在出图的上游调用打断成 context canceled，网关记 502、不扣费，而上游那边
@@ -886,6 +895,39 @@ func rewriteOpenAIImagesModel(body []byte, contentType string, model string) ([]
 		return nil, "", fmt.Errorf("rewrite image request model: %w", err)
 	}
 	return rewritten, contentType, nil
+}
+
+// normalizeOpenAIImagesEditsJSONImages converts bare string entries in JSON
+// `images` arrays (e.g. `"images": ["data:image/png;base64,..."]`) into the
+// canonical object form `{"image_url": "..."}` required by OpenAI-compatible
+// upstream `/v1/images/edits` endpoints.
+func normalizeOpenAIImagesEditsJSONImages(body []byte) []byte {
+	images := gjson.GetBytes(body, "images")
+	if !images.Exists() || !images.IsArray() {
+		return body
+	}
+	needsRewrite := false
+	for _, item := range images.Array() {
+		if item.Type == gjson.String {
+			needsRewrite = true
+			break
+		}
+	}
+	if !needsRewrite {
+		return body
+	}
+	out := body
+	for i, item := range images.Array() {
+		if item.Type != gjson.String {
+			continue
+		}
+		if updated, err := sjson.SetBytes(out, fmt.Sprintf("images.%d", i), map[string]string{
+			"image_url": strings.TrimSpace(item.String()),
+		}); err == nil {
+			out = updated
+		}
+	}
+	return out
 }
 
 func rewriteOpenAIImagesMultipartModel(body []byte, contentType string, model string) ([]byte, string, error) {

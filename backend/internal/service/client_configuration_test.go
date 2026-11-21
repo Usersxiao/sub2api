@@ -375,3 +375,78 @@ func TestClientConfigurationSaveAndFailures(t *testing.T) {
 	_, err = svc.Snapshot(context.Background(), 1)
 	require.ErrorIs(t, err, ErrUserNotFound)
 }
+
+func TestClientConfigurationDiscoversImageRoutesFromImageGroups(t *testing.T) {
+	svc, _, groups, _, accounts := clientConfigServiceFixture(t)
+	groups.groups = append(groups.groups, Group{
+		ID:                   5,
+		Name:                 "PRIVATE_IMAGE_GROUP",
+		Platform:             PlatformOpenAI,
+		Status:               StatusActive,
+		AllowImageGeneration: true,
+	})
+	accounts.accounts = []Account{
+		{
+			ID:          1,
+			Name:        "PRIVATE_ACCOUNT",
+			Platform:    PlatformOpenAI,
+			Status:      StatusActive,
+			Schedulable: true,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"test-model":          "test-model",
+					"gpt-image-2":         "gpt-image-2",
+					"gpt-image-2.5":       "gpt-image-2.5",
+					"gpt-image-2.5-flare": "gpt-image-2.5-flare",
+				},
+				"api_key": "PRIVATE_SECRET",
+			},
+		},
+	}
+
+	snapshot, err := svc.Snapshot(context.Background(), 1)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-image-2", snapshot.Catalog.Defaults["image"])
+
+	imageRoutes := make([]ClientModelRoute, 0)
+	for _, route := range snapshot.Catalog.Routes {
+		if route.Operation == "image" {
+			imageRoutes = append(imageRoutes, route)
+		}
+	}
+	require.Len(t, imageRoutes, 3)
+	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5", "gpt-image-2.5-flare"}, []string{
+		imageRoutes[0].RouteID,
+		imageRoutes[1].RouteID,
+		imageRoutes[2].RouteID,
+	})
+	require.Equal(t, "images", imageRoutes[0].Protocol)
+	require.Equal(t, "json", imageRoutes[0].Transport)
+	require.Equal(t, []string{"text", "image"}, imageRoutes[0].InputKinds)
+	require.Equal(t, []string{"image"}, imageRoutes[0].OutputKinds)
+	require.True(t, imageRoutes[0].Capabilities.Uploads)
+	require.NotNil(t, imageRoutes[0].Limits.ReferenceImages)
+	require.Equal(t, int64(4), *imageRoutes[0].Limits.ReferenceImages)
+	for _, param := range imageRoutes[0].Parameters {
+		require.NoError(t, validateClientParameter(param))
+	}
+
+	raw, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	for _, private := range []string{"PRIVATE_", "groupIds", "GroupIDs", "Credentials", "api_key"} {
+		require.NotContains(t, string(raw), private)
+	}
+
+	// Group allowlist filters discovered image models cleanly.
+	groups.groups[1].ModelAllowlist = GroupModelAllowlist{Enabled: true, Models: []string{"gpt-image-2"}}
+	filtered, err := svc.Snapshot(context.Background(), 1)
+	require.NoError(t, err)
+	filteredImages := 0
+	for _, route := range filtered.Catalog.Routes {
+		if route.Operation == "image" {
+			filteredImages++
+			require.Equal(t, "gpt-image-2", route.Target.ModelID)
+		}
+	}
+	require.Equal(t, 1, filteredImages)
+}

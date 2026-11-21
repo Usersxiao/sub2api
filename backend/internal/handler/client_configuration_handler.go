@@ -82,15 +82,27 @@ func (h *ClientConfigurationHandler) GetConfiguration(c *gin.Context) {
 		response.Error(c, http.StatusServiceUnavailable, "Client configuration is temporarily unavailable")
 		return
 	}
-	if snapshot != nil && (h.chatExecution || h.runningHub != nil) {
-		published := *snapshot
-		if h.chatExecution {
-			published.Bootstrap.Features.Chat = true
+	if snapshot != nil {
+		hasAvailableImage := false
+		for _, route := range snapshot.Catalog.Routes {
+			if route.Operation == "image" && route.Availability.Status == "available" {
+				hasAvailableImage = true
+				break
+			}
 		}
-		if h.runningHub != nil {
-			published.Bootstrap.Features.Runninghub = h.runningHub.IsFeatureEnabledForUser(c.Request.Context(), subject.UserID)
+		if h.chatExecution || h.runningHub != nil || hasAvailableImage {
+			published := *snapshot
+			if h.chatExecution {
+				published.Bootstrap.Features.Chat = true
+			}
+			if hasAvailableImage {
+				published.Bootstrap.Features.Media = true
+			}
+			if h.runningHub != nil {
+				published.Bootstrap.Features.Runninghub = h.runningHub.IsFeatureEnabledForUser(c.Request.Context(), subject.UserID)
+			}
+			snapshot = &published
 		}
-		snapshot = &published
 	}
 	response.Success(c, snapshot)
 }

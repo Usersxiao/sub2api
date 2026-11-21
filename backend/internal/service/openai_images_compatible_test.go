@@ -149,3 +149,42 @@ func TestCompatibleImagesNativeAccountsRejectGeminiBeforeForwarding(t *testing.T
 		}
 	}
 }
+
+func TestOpenAIImagesEditsJSONStringImagesArray(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-image-2","prompt":"给这只海獭戴上一顶贝雷帽","images":["data:image/png;base64,iVBORw0KGgo="],"n":1,"response_format":"url"}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, openAIImagesEditsEndpoint, bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	upstream := &httpUpstreamRecorder{
+		resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":[{"url":"https://cdn.example/edited.png"}]}`)),
+		},
+	}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+	require.NoError(t, err)
+	require.True(t, parsed.IsEdits())
+	require.Equal(t, []string{"data:image/png;base64,iVBORw0KGgo="}, parsed.InputImageURLs)
+	require.Equal(t, "url", parsed.ResponseFormat)
+
+	account := &Account{
+		ID:       3,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-image-test",
+			"base_url": "https://ai2api.cc/",
+		},
+	}
+	result, err := svc.ForwardImages(c.Request.Context(), c, account, body, parsed, "")
+	require.NoError(t, err)
+	require.Equal(t, 1, result.ImageCount)
+	require.Equal(t, "https://ai2api.cc/v1/images/edits", upstream.lastReq.URL.String())
+	require.Equal(t, "data:image/png;base64,iVBORw0KGgo=", gjson.GetBytes(upstream.lastBody, "images.0.image_url").String())
+	require.Equal(t, "url", gjson.GetBytes(upstream.lastBody, "response_format").String())
+}
