@@ -23,15 +23,15 @@ const (
 )
 
 var (
-	ErrRunningHubNoDB           = errors.New("RunningHub requires a database")
-	ErrRunningHubPoolBusy       = errors.New("all RunningHub accounts are busy, please retry later")
-	ErrRunningHubInsufficient   = errors.New("insufficient RH credits")
-	ErrRunningHubNotFound       = errors.New("not found")
-	ErrRunningHubInvalidInput   = errors.New("invalid input")
-	ErrRunningHubDailyLimit     = errors.New("daily points limit exceeded")
-	ErrRunningHubAppUnavailable = errors.New("app unavailable")
-	ErrRunningHubForbidden      = errors.New("forbidden")
-	ErrRunningHubSalePaused     = errors.New("point package sale is paused")
+	ErrRunningHubNoDB           = errors.New("AI 应用数据服务暂不可用")
+	ErrRunningHubPoolBusy       = errors.New("当前生成通道繁忙，请稍后重试")
+	ErrRunningHubInsufficient   = errors.New("积分余额不足，请先购买积分")
+	ErrRunningHubNotFound       = errors.New("未找到对应的 AI 应用或资源")
+	ErrRunningHubInvalidInput   = errors.New("提交参数无效，请检查后重试")
+	ErrRunningHubDailyLimit     = errors.New("已达到今日生成积分上限，请明日再试")
+	ErrRunningHubAppUnavailable = errors.New("该 AI 应用当前不可用")
+	ErrRunningHubForbidden      = errors.New("当前账号无权执行该操作")
+	ErrRunningHubSalePaused     = errors.New("当前积分包暂时停售")
 )
 
 // RunningHubAccount is the public/admin view of a pool entry (never exposes full API key).

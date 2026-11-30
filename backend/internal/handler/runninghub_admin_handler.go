@@ -234,6 +234,31 @@ func (h *RunningHubHandler) AdminCheckWorkflowDrift(c *gin.Context) {
 	response.Success(c, gin.H{"broken_count": broken})
 }
 
+func (h *RunningHubHandler) AdminListOfficialCategories(c *gin.Context) {
+	cats, err := h.svc.ListOfficialCategories(c.Request.Context(), c.Query("refresh") == "1")
+	if err != nil {
+		rhError(c, err)
+		return
+	}
+	response.Success(c, cats)
+}
+
+func (h *RunningHubHandler) AdminSyncOfficialWorkflows(c *gin.Context) {
+	var req service.RunningHubSyncOfficialRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			response.BadRequest(c, err.Error())
+			return
+		}
+	}
+	res, err := h.svc.SyncOfficialWorkflows(c.Request.Context(), req)
+	if err != nil {
+		rhError(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
 func (h *RunningHubHandler) AdminDeleteWorkflow(c *gin.Context) {
 	id, ok := pathID(c)
 	if !ok {

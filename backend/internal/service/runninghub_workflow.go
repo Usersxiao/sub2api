@@ -118,6 +118,12 @@ type RunningHubUserApp struct {
 	Description       string           `json:"description"`
 	CoverURL          string           `json:"cover_url"`
 	Category          string           `json:"category"`
+	SubCategory       string           `json:"sub_category,omitempty"`
+	Tags              []string         `json:"tags,omitempty"`
+	UseCount          int64            `json:"use_count,omitempty"`
+	LikeCount         int64            `json:"like_count,omitempty"`
+	OwnerName         string           `json:"owner_name,omitempty"`
+	Featured          bool             `json:"featured,omitempty"`
 	FormSchema        RHFormSchema     `json:"form_schema"`
 	Limits            RHWorkflowLimits `json:"limits"`
 	Stats             RHWorkflowStats  `json:"stats"`
@@ -381,9 +387,13 @@ func (s *RunningHubService) getEnabledWorkflowByWebappID(ctx context.Context, we
 	if s.db == nil {
 		return RunningHubWorkflow{}, ErrRunningHubNoDB
 	}
+	trimmed := strings.TrimSpace(webappID)
 	w, err := scanRHWorkflow(s.db.QueryRowContext(ctx,
-		`SELECT `+rhWorkflowCols+` FROM runninghub_workflows WHERE webapp_id = $1`, strings.TrimSpace(webappID)))
+		`SELECT `+rhWorkflowCols+` FROM runninghub_workflows WHERE webapp_id = $1`, trimmed))
 	if errors.Is(err, sql.ErrNoRows) {
+		if onboarded, oerr := s.ensureOfficialWorkflow(ctx, trimmed); oerr == nil {
+			return onboarded, nil
+		}
 		return w, ErrRunningHubNotFound
 	}
 	if err != nil {
@@ -669,7 +679,7 @@ func (s *RunningHubService) CreateWorkflow(ctx context.Context, in RunningHubWor
 	}
 	coverURL := detail.coverURL()
 
-	avgSec := detail.AvgRunningSeconds
+	avgSec := int(detail.AvgRunningSeconds)
 	if in.EstimatedRH <= 0 {
 		if est := rhEstimateCoins(avgSec, in.InstanceType); est > 0 {
 			in.EstimatedRH = est
@@ -697,7 +707,12 @@ func (s *RunningHubService) CreateWorkflow(ctx context.Context, in RunningHubWor
 		accessPwdEnc = enc
 	}
 
-	exMedia := RHExampleMedia{CoverURL: coverURL}
+	exMedia := RHExampleMedia{CoverURL: coverURL, PreviewVideoURL: detail.previewVideoURL()}
+	if strings.TrimSpace(in.Category) == "" && len(detail.Tags) > 0 {
+		cat, _ := s.resolveOfficialCategoryFromTags(ctx, detail.Tags)
+		in.Category = cat
+	}
+	in.Description = cleanRHDescription(in.Description)
 
 	created, err := scanRHWorkflow(s.db.QueryRowContext(ctx,
 		`INSERT INTO runninghub_workflows
@@ -747,7 +762,7 @@ func (s *RunningHubService) RefreshWorkflowNodes(ctx context.Context, id int64) 
 	coverURL := w.CoverURL
 	if d, derr := s.fetchAppDetail(ctx, a.APIKey, w.WebappID); derr == nil {
 		if d.AvgRunningSeconds > 0 {
-			avgSec = d.AvgRunningSeconds
+			avgSec = int(d.AvgRunningSeconds)
 		}
 		if d.coverURL() != "" {
 			coverURL = d.coverURL()

@@ -77,16 +77,37 @@ func (h *RunningHubHandler) allowWebhookIP(ip string) bool {
 	return true
 }
 
+func sanitizeUserRHErrorMessage(raw string, fallback string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return fallback
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "resource not found") || lower == "not found" {
+		return "该 AI 应用暂不可用或已下架，请更换其他应用重试"
+	}
+	if strings.Contains(lower, "pool is currently busy") || strings.Contains(lower, "accounts are busy") || strings.Contains(lower, "no enabled runninghub account") {
+		return "当前生成通道繁忙，请稍后重试"
+	}
+	if strings.Contains(lower, "access forbidden") {
+		return "当前账号暂无权限使用该 AI 应用"
+	}
+	if strings.Contains(lower, "runninghub") {
+		return fallback
+	}
+	return s
+}
+
 // rhError maps service errors to HTTP status + fixed machine-readable reason codes (§3.7).
 func rhError(c *gin.Context, err error) {
 	var ue *service.RunningHubUpstreamError
 	switch {
 	case errors.Is(err, service.ErrRunningHubNotFound):
-		response.ErrorWithDetails(c, http.StatusNotFound, err.Error(), "not_found", nil)
+		response.ErrorWithDetails(c, http.StatusNotFound, sanitizeUserRHErrorMessage(err.Error(), "该 AI 应用暂不可用或已下架"), "not_found", nil)
 	case errors.Is(err, service.ErrRunningHubForbidden):
-		response.ErrorWithDetails(c, http.StatusForbidden, err.Error(), "forbidden", nil)
+		response.ErrorWithDetails(c, http.StatusForbidden, sanitizeUserRHErrorMessage(err.Error(), "当前账号无权执行该操作"), "forbidden", nil)
 	case errors.Is(err, service.ErrRunningHubInvalidInput):
-		response.ErrorWithDetails(c, http.StatusBadRequest, err.Error(), "invalid_input", nil)
+		response.ErrorWithDetails(c, http.StatusBadRequest, sanitizeUserRHErrorMessage(err.Error(), "提交参数无效，请检查后重试"), "invalid_input", nil)
 	case errors.Is(err, service.ErrRunningHubInsufficient):
 		response.ErrorWithDetails(c, http.StatusPaymentRequired, "积分余额不足，请先购买积分", "insufficient_points", nil)
 	case errors.Is(err, service.ErrRunningHubDailyLimit):
@@ -98,14 +119,14 @@ func rhError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrRunningHubSalePaused):
 		response.ErrorWithDetails(c, http.StatusForbidden, "当前积分包暂时停售", "sale_paused", nil)
 	case errors.Is(err, service.ErrRunningHubNoDB):
-		response.ErrorWithDetails(c, http.StatusServiceUnavailable, err.Error(), "service_unavailable", nil)
+		response.ErrorWithDetails(c, http.StatusServiceUnavailable, "AI 应用服务暂不可用", "service_unavailable", nil)
 	case errors.As(err, &ue):
-		response.ErrorWithDetails(c, http.StatusBadGateway, err.Error(), "upstream_busy", nil)
+		response.ErrorWithDetails(c, http.StatusBadGateway, sanitizeUserRHErrorMessage(err.Error(), "当前生成通道繁忙，请稍后重试"), "upstream_busy", nil)
 	default:
 		if response.ErrorFrom(c, err) {
 			return
 		}
-		response.ErrorWithDetails(c, http.StatusBadRequest, err.Error(), "invalid_input", nil)
+		response.ErrorWithDetails(c, http.StatusBadRequest, sanitizeUserRHErrorMessage(err.Error(), "请求处理失败，请稍后重试"), "invalid_input", nil)
 	}
 }
 
@@ -310,12 +331,75 @@ func (h *RunningHubHandler) ListApps(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if strings.TrimSpace(c.Query("official")) == "1" {
+		page, _ := strconv.Atoi(c.Query("page"))
+		pageSize, _ := strconv.Atoi(c.Query("page_size"))
+		catPage, err := h.svc.BrowseOfficialCatalog(c.Request.Context(), uid, service.RunningHubCatalogQuery{
+			Category:    c.Query("category"),
+			SubCategory: c.Query("sub_category"),
+			Sort:        c.Query("sort"),
+			Search:      c.Query("search"),
+			Page:        page,
+			PageSize:    pageSize,
+			Refresh:     c.Query("refresh") == "1",
+		})
+		if err != nil {
+			rhError(c, err)
+			return
+		}
+		response.Success(c, catPage)
+		return
+	}
 	apps, err := h.svc.ListUserApps(c.Request.Context(), uid)
 	if err != nil {
 		rhError(c, err)
 		return
 	}
+	if cat := strings.TrimSpace(c.Query("category")); cat != "" && cat != "all" {
+		filtered := make([]service.RunningHubUserApp, 0, len(apps))
+		for _, a := range apps {
+			if strings.EqualFold(a.Category, cat) || strings.EqualFold(a.SubCategory, cat) {
+				filtered = append(filtered, a)
+			}
+		}
+		apps = filtered
+	}
 	response.Success(c, apps)
+}
+
+func (h *RunningHubHandler) ListCategories(c *gin.Context) {
+	if _, ok := h.userID(c); !ok {
+		return
+	}
+	cats, err := h.svc.ListOfficialCategories(c.Request.Context(), c.Query("refresh") == "1")
+	if err != nil {
+		rhError(c, err)
+		return
+	}
+	response.Success(c, cats)
+}
+
+func (h *RunningHubHandler) BrowseCatalog(c *gin.Context) {
+	uid, ok := h.userID(c)
+	if !ok {
+		return
+	}
+	page, _ := strconv.Atoi(c.Query("page"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	catPage, err := h.svc.BrowseOfficialCatalog(c.Request.Context(), uid, service.RunningHubCatalogQuery{
+		Category:    c.Query("category"),
+		SubCategory: c.Query("sub_category"),
+		Sort:        c.Query("sort"),
+		Search:      c.Query("search"),
+		Page:        page,
+		PageSize:    pageSize,
+		Refresh:     c.Query("refresh") == "1",
+	})
+	if err != nil {
+		rhError(c, err)
+		return
+	}
+	response.Success(c, catPage)
 }
 
 func (h *RunningHubHandler) GetApp(c *gin.Context) {

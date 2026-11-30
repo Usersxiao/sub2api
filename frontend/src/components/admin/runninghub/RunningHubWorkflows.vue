@@ -2,17 +2,37 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <p class="text-sm text-gray-500 dark:text-gray-400">
-        输入 RunningHub AI 应用 webappId 自动生成草稿表单，核对开放字段与限制后上架到客户端商店。
+        支持一键同步 RunningHub 官方全部分类 AI 应用，或输入 webappId 导入并细调表单后上架。
       </p>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="btn btn-secondary shrink-0" :disabled="checkingDrift" @click="handleCheckDrift">
           {{ checkingDrift ? '检测中…' : '检测节点漂移' }}
+        </button>
+        <button type="button" class="btn btn-secondary shrink-0" @click="showSyncOfficial = true">
+          同步官方应用
         </button>
         <button type="button" class="btn btn-primary shrink-0" @click="showAdd = true">
           <Icon name="plus" size="md" class="mr-2" />
           导入 AI 应用
         </button>
       </div>
+    </div>
+
+    <div v-if="categoryOptions.length > 1" class="flex flex-wrap items-center gap-1.5">
+      <button
+        v-for="cat in categoryOptions"
+        :key="cat.key"
+        type="button"
+        class="rounded-full px-3 py-1 text-xs font-medium transition-colors"
+        :class="
+          selectedCategory === cat.key
+            ? 'bg-gray-900 text-white dark:bg-white dark:text-gray-900'
+            : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-300'
+        "
+        @click="selectedCategory = cat.key"
+      >
+        {{ cat.label }} ({{ cat.count }})
+      </button>
     </div>
 
     <p v-if="driftNotice" class="rounded-md bg-blue-50 px-4 py-2 text-xs text-blue-700 dark:bg-blue-900/20 dark:text-blue-300">
@@ -37,7 +57,7 @@
             </tr>
           </thead>
           <tbody class="divide-y divide-gray-100 dark:divide-dark-600">
-            <tr v-for="w in workflows" :key="w.id" class="hover:bg-gray-50/60 dark:hover:bg-dark-700/30">
+            <tr v-for="w in filteredWorkflows" :key="w.id" class="hover:bg-gray-50/60 dark:hover:bg-dark-700/30">
               <td class="px-5 py-4">
                 <div class="font-medium text-gray-900 dark:text-white">{{ w.name }}</div>
                 <div v-if="w.description" class="max-w-[240px] truncate text-xs text-gray-400">{{ w.description }}</div>
@@ -141,19 +161,62 @@
       </form>
     </div>
 
+    <!-- 同步官方 AI 应用对话框 -->
+    <div v-if="showSyncOfficial" class="fixed inset-0 z-50 flex items-center justify-center bg-gray-900/50 p-4" @click.self="showSyncOfficial = false">
+      <form class="w-full max-w-md rounded-xl bg-white p-6 shadow-2xl dark:bg-dark-800" @submit.prevent="handleSyncOfficial">
+        <h2 class="mb-4 text-base font-semibold text-gray-900 dark:text-white">拉取 RunningHub 官方 AI 应用</h2>
+        <div class="space-y-4">
+          <label class="block text-sm text-gray-700 dark:text-gray-300">
+            拉取分类范围
+            <select v-model="syncForm.category" class="input mt-1 text-sm">
+              <option value="all">官方精选 + 全部分类（推荐）</option>
+              <option value="featured">仅官方精选与推荐工具</option>
+              <option v-for="c in officialCategories" :key="c.id" :value="c.id">
+                {{ c.name }}
+              </option>
+            </select>
+          </label>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="block text-sm text-gray-700 dark:text-gray-300">
+              单次最多同步数量
+              <input v-model.number="syncForm.limit" type="number" min="5" max="200" class="input mt-1 text-sm" />
+            </label>
+            <label class="block text-sm text-gray-700 dark:text-gray-300">
+              每分类拉取数
+              <input v-model.number="syncForm.per_category" type="number" min="1" max="30" class="input mt-1 text-sm" />
+            </label>
+          </div>
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model="syncForm.auto_enable" type="checkbox" class="rounded" />
+            同步后自动上架（自动映射官方分类与输入表单）
+          </label>
+        </div>
+        <p v-if="syncError" class="mt-3 text-sm text-red-600 dark:text-red-400" role="alert">{{ syncError }}</p>
+        <div class="mt-6 flex justify-end gap-3">
+          <button type="button" class="btn btn-secondary" :disabled="syncingOfficial" @click="showSyncOfficial = false">取消</button>
+          <button type="submit" class="btn btn-primary" :disabled="syncingOfficial">
+            {{ syncingOfficial ? '正在拉取官方应用…' : '立即拉取' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
     <RunningHubWorkflowEditor v-if="editing" :workflow="editing" :readonly="editMode === 'preview'" @close="editing = null" @saved="onSaved" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
   checkWorkflowDrift,
   createWorkflow,
   deleteWorkflow,
+  listOfficialCategories,
   listWorkflows,
+  syncOfficialWorkflows,
   updateWorkflow,
+  type RunningHubOfficialCategory,
   type RunningHubWorkflow,
   type RunningHubWorkflowStatus,
 } from '@/api/admin/runninghub'
@@ -161,6 +224,8 @@ import RunningHubWorkflowEditor from './RunningHubWorkflowEditor.vue'
 import { errMsg } from './errors'
 
 const workflows = ref<RunningHubWorkflow[]>([])
+const officialCategories = ref<RunningHubOfficialCategory[]>([])
+const selectedCategory = ref('all')
 const loading = ref(false)
 const checkingDrift = ref(false)
 const driftNotice = ref('')
@@ -172,6 +237,16 @@ const editMode = ref<'preview' | 'edit'>('preview')
 const showAdd = ref(false)
 const adding = ref(false)
 const addError = ref('')
+
+const showSyncOfficial = ref(false)
+const syncingOfficial = ref(false)
+const syncError = ref('')
+const syncForm = ref({
+  category: 'all',
+  limit: 80,
+  per_category: 4,
+  auto_enable: true,
+})
 const optionalNumber = (v: string | number | undefined): number | undefined =>
   typeof v === 'number' && isFinite(v) && v > 0 ? v : undefined
 
@@ -214,15 +289,53 @@ function statusClass(st: RunningHubWorkflowStatus) {
   }
 }
 
+const categoryOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const w of workflows.value) {
+    const label = categoryLabel(w.category)
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  const list = [{ key: 'all', label: '全部', count: workflows.value.length }]
+  for (const [label, count] of counts.entries()) {
+    list.push({ key: label, label, count })
+  }
+  return list
+})
+
+const filteredWorkflows = computed(() => {
+  if (selectedCategory.value === 'all') return workflows.value
+  return workflows.value.filter((w) => categoryLabel(w.category) === selectedCategory.value)
+})
+
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    workflows.value = await listWorkflows()
+    const [wfs, cats] = await Promise.all([
+      listWorkflows(),
+      listOfficialCategories().catch(() => []),
+    ])
+    workflows.value = wfs
+    officialCategories.value = cats
   } catch (e) {
     error.value = errMsg(e)
   } finally {
     loading.value = false
+  }
+}
+
+async function handleSyncOfficial() {
+  syncingOfficial.value = true
+  syncError.value = ''
+  try {
+    const res = await syncOfficialWorkflows(syncForm.value)
+    showSyncOfficial.value = false
+    driftNotice.value = `已从 RunningHub 官方同步 ${res.synced_count} 个应用（新增 ${res.created_count}，更新 ${res.updated_count}）。`
+    await load()
+  } catch (e) {
+    syncError.value = errMsg(e)
+  } finally {
+    syncingOfficial.value = false
   }
 }
 

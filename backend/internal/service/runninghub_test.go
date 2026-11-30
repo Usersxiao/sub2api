@@ -243,8 +243,8 @@ func TestFetchAppDetail(t *testing.T) {
 	d, err := s.fetchAppDetail(context.Background(), "k", "app1")
 	require.NoError(t, err)
 	require.Equal(t, "InfiniteTalk", d.Name)
-	require.Equal(t, 1403, d.AvgRunningSeconds)
-	require.Equal(t, 94, d.RunningSuccessRate)
+	require.EqualValues(t, 1403, d.AvgRunningSeconds)
+	require.EqualValues(t, 94, d.RunningSuccessRate)
 }
 
 func TestRHEstimateCoinsAndDriftHash(t *testing.T) {

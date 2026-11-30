@@ -24,25 +24,29 @@ const (
 )
 
 var (
-	errRHQueueMaxed          = errors.New("RunningHub account queue is full")
-	errRHInsufficientBalance = errors.New("RunningHub account has insufficient balance")
+	errRHQueueMaxed          = errors.New("当前生成通道队列已满，请稍后重试")
+	errRHInsufficientBalance = errors.New("当前生成通道额度不足，请稍后重试")
 )
 
-// rhEnvelope is the common {code,msg,data} wrapper of RunningHub OpenAPI responses.
+// rhEnvelope is the common {code,msg,data} wrapper of upstream OpenAPI responses.
 type rhEnvelope struct {
 	Code int             `json:"code"`
 	Msg  string          `json:"msg"`
 	Data json.RawMessage `json:"data"`
 }
 
-// RunningHubUpstreamError carries a non-zero business code from RunningHub.
+// RunningHubUpstreamError carries a non-zero business code from upstream.
 type RunningHubUpstreamError struct {
 	Code int
 	Msg  string
 }
 
 func (e *RunningHubUpstreamError) Error() string {
-	return fmt.Sprintf("RunningHub error %d: %s", e.Code, e.Msg)
+	msg := cleanRHDescription(e.Msg)
+	if msg == "" {
+		return fmt.Sprintf("生成服务调用异常 (%d)", e.Code)
+	}
+	return fmt.Sprintf("生成服务调用异常 (%d): %s", e.Code, msg)
 }
 
 func (s *RunningHubService) decodeEnvelope(res *http.Response) (rhEnvelope, error) {
@@ -51,9 +55,9 @@ func (s *RunningHubService) decodeEnvelope(res *http.Response) (rhEnvelope, erro
 	var env rhEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return env, fmt.Errorf("RunningHub HTTP %d", res.StatusCode)
+			return env, fmt.Errorf("生成服务响应状态异常 (%d)", res.StatusCode)
 		}
-		return env, fmt.Errorf("RunningHub: invalid response: %w", err)
+		return env, fmt.Errorf("生成服务返回格式异常: %w", err)
 	}
 	if env.Code == rhCodeQueueMaxed {
 		return env, errRHQueueMaxed
@@ -65,7 +69,7 @@ func (s *RunningHubService) decodeEnvelope(res *http.Response) (rhEnvelope, erro
 		return env, &RunningHubUpstreamError{Code: env.Code, Msg: env.Msg}
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return env, fmt.Errorf("RunningHub HTTP %d", res.StatusCode)
+		return env, fmt.Errorf("生成服务响应状态异常 (%d)", res.StatusCode)
 	}
 	return env, nil
 }
@@ -77,7 +81,9 @@ func (s *RunningHubService) upstreamPost(ctx context.Context, path, key string, 
 		return rhEnvelope{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	if strings.TrimSpace(key) != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	res, err := s.httpClient.Do(req)
 	if err != nil {
 		return rhEnvelope{}, fmt.Errorf("%s", redactRHString(err.Error(), key))
@@ -85,17 +91,78 @@ func (s *RunningHubService) upstreamPost(ctx context.Context, path, key string, 
 	return s.decodeEnvelope(res)
 }
 
+func (s *RunningHubService) publicPost(ctx context.Context, path string, body any) (rhEnvelope, error) {
+	b, _ := json.Marshal(body)
+	base := s.baseURL
+	if base == "" {
+		base = "https://www.runninghub.cn"
+	}
+	client := s.httpClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(b))
+	if err != nil {
+		return rhEnvelope{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	res, err := client.Do(req)
+	if err != nil {
+		return rhEnvelope{}, err
+	}
+	return s.decodeEnvelope(res)
+}
+
+// rhFlexInt unmarshals JSON numbers (114) and numeric strings ("114") interchangeably.
+type rhFlexInt int
+
+func (fi *rhFlexInt) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*fi = 0
+		return nil
+	}
+	s = strings.Trim(s, `"`)
+	if s == "" {
+		*fi = 0
+		return nil
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		*fi = rhFlexInt(n)
+		return nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		*fi = rhFlexInt(math.Round(f))
+		return nil
+	}
+	*fi = 0
+	return nil
+}
+
 // rhNode is one entry of a webapp's nodeInfoList.
 type rhNode = map[string]any
 
+type rhOfficialTag struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	NameEn string `json:"nameEn"`
+	Labels string `json:"labels"`
+}
+
 // rhAppDetail holds the fields we care about from /api/webapp/detail.
 type rhAppDetail struct {
-	Name               string    `json:"name"`
-	Description        string    `json:"description"`
-	Covers             []rhCover `json:"covers"`
-	InstanceType       string    `json:"instanceType"`
-	AvgRunningSeconds  int       `json:"avgRunningSeconds"`
-	RunningSuccessRate int       `json:"runningSuccessRate"`
+	ID                 string          `json:"id"`
+	Name               string          `json:"name"`
+	Description        string          `json:"description"`
+	Covers             []rhCover       `json:"covers"`
+	Preview            *rhCover        `json:"preview"`
+	Tags               []rhOfficialTag `json:"tags"`
+	InputNodes         []rhNode        `json:"inputNodes"`
+	InstanceType       string          `json:"instanceType"`
+	AvgRunningSeconds  rhFlexInt       `json:"avgRunningSeconds"`
+	RunningSuccessRate rhFlexInt       `json:"runningSuccessRate"`
 }
 
 type rhCover struct {
@@ -103,13 +170,51 @@ type rhCover struct {
 	ThumbnailURI string `json:"thumbnailUri"`
 }
 
-// coverURL returns the thumbnail URI of the first cover image.
+func isRHVideoURL(u string) bool {
+	lower := strings.ToLower(strings.SplitN(strings.TrimSpace(u), "?", 2)[0])
+	return strings.HasSuffix(lower, ".mp4") || strings.HasSuffix(lower, ".webm") || strings.HasSuffix(lower, ".mov")
+}
+
+func toStaticRHCoverURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	base := strings.SplitN(trimmed, "?", 2)[0]
+	if isRHVideoURL(base) {
+		if strings.Contains(base, "rh-images.xiaoyaoyou.com") {
+			return base + "?x-oss-process=video/snapshot,t_500,f_jpg,m_fast"
+		}
+		return ""
+	}
+	return trimmed
+}
+
+// coverURL returns a static image thumbnail URI of the first cover image.
 func (d rhAppDetail) coverURL() string {
 	for _, c := range d.Covers {
-		if c.ThumbnailURI != "" {
-			return c.ThumbnailURI
+		if u := toStaticRHCoverURL(c.ThumbnailURI); u != "" {
+			return u
 		}
-		if c.URL != "" {
+		if u := toStaticRHCoverURL(c.URL); u != "" {
+			return u
+		}
+	}
+	if d.Preview != nil {
+		if u := toStaticRHCoverURL(d.Preview.ThumbnailURI); u != "" {
+			return u
+		}
+		if u := toStaticRHCoverURL(d.Preview.URL); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+// previewVideoURL returns the first video cover URL if the app uses a video cover.
+func (d rhAppDetail) previewVideoURL() string {
+	for _, c := range d.Covers {
+		if isRHVideoURL(c.URL) {
 			return c.URL
 		}
 	}
@@ -118,11 +223,20 @@ func (d rhAppDetail) coverURL() string {
 
 // fetchAppDetail calls /api/webapp/detail and returns the subset of fields we use.
 func (s *RunningHubService) fetchAppDetail(ctx context.Context, key, webappID string) (rhAppDetail, error) {
-	env, err := s.upstreamPost(ctx, "/api/webapp/detail", key, map[string]any{
-		"apiKey":   key,
+	payload := map[string]any{
 		"webappId": webappID,
 		"id":       webappID,
-	})
+	}
+	if strings.TrimSpace(key) != "" {
+		payload["apiKey"] = key
+	}
+	var env rhEnvelope
+	var err error
+	if strings.TrimSpace(key) != "" {
+		env, err = s.upstreamPost(ctx, "/api/webapp/detail", key, payload)
+	} else {
+		env, err = s.publicPost(ctx, "/api/webapp/detail", payload)
+	}
 	if err != nil {
 		return rhAppDetail{}, fmt.Errorf("fetch webapp detail: %w", err)
 	}

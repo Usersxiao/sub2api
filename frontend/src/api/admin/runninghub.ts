@@ -446,6 +446,49 @@ export async function testRunWorkflow(
   return data
 }
 
+export interface RunningHubOfficialSubCategory {
+  id: string
+  name: string
+  name_en?: string
+}
+
+export interface RunningHubOfficialCategory {
+  id: string
+  name: string
+  name_en?: string
+  children: RunningHubOfficialSubCategory[]
+}
+
+export interface RunningHubSyncOfficialRequest {
+  category?: string
+  per_category?: number
+  limit?: number
+  auto_enable?: boolean
+}
+
+export interface RunningHubSyncOfficialResult {
+  synced_count: number
+  created_count: number
+  updated_count: number
+  failed_count: number
+}
+
+export async function listOfficialCategories(refresh = false): Promise<RunningHubOfficialCategory[]> {
+  const { data } = await apiClient.get<RunningHubOfficialCategory[] | null>(`${base}/categories`, {
+    params: refresh ? { refresh: '1' } : undefined,
+  })
+  return data ?? []
+}
+
+export async function syncOfficialWorkflows(
+  req: RunningHubSyncOfficialRequest,
+): Promise<RunningHubSyncOfficialResult> {
+  const { data } = await apiClient.post<RunningHubSyncOfficialResult>(`${base}/workflows/sync-official`, req, {
+    timeout: 5 * 60 * 1000,
+  })
+  return data
+}
+
 export async function checkWorkflowDrift(): Promise<{ broken_count: number }> {
   const { data } = await apiClient.post<{ broken_count: number }>(`${base}/workflows/check-drift`)
   return data

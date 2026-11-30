@@ -33,7 +33,9 @@ func RegisterRunningHubRoutes(
 		rh.GET("/points/orders", h.ListMyPointsOrders)
 		rh.GET("/points/orders/:id", h.GetPointsOrder)
 
+		rh.GET("/categories", h.ListCategories)
 		rh.GET("/apps", h.ListApps)
+		rh.GET("/apps/catalog", h.BrowseCatalog)
 		rh.GET("/apps/:id", h.GetApp)
 		rh.POST("/apps/:id/estimate", h.Estimate)
 		rh.POST("/apps/:id/tasks", h.SubmitAppTask)
@@ -65,8 +67,10 @@ func RegisterRunningHubRoutes(
 		adminRH.GET("/accounts/renewals", h.AdminListAccountRenewals)
 		adminRH.POST("/accounts/:id/renewals", h.AdminAddAccountRenewal)
 
+		adminRH.GET("/categories", h.AdminListOfficialCategories)
 		adminRH.GET("/workflows", h.AdminListWorkflows)
 		adminRH.POST("/workflows", h.AdminCreateWorkflow)
+		adminRH.POST("/workflows/sync-official", h.AdminSyncOfficialWorkflows)
 		adminRH.POST("/workflows/check-drift", h.AdminCheckWorkflowDrift)
 		adminRH.GET("/workflows/:id", h.AdminGetWorkflow)
 		adminRH.PATCH("/workflows/:id", h.AdminUpdateWorkflow)
